@@ -1,0 +1,579 @@
+diff --git a/protocol/Cargo.toml b/protocol/Cargo.toml
+index d3b72f4..38bb28a 100644
+--- a/protocol/Cargo.toml
++++ b/protocol/Cargo.toml
+@@ -1,5 +1,5 @@
+ [workspace]
+-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "desktop-config", "desktop-media", "desktop-ui", "policy", "traverse"]
++members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "desktop-config", "desktop-media", "desktop-ui", "policy", "traverse", "webos-probe"]
+ # The desktop client needs SDL3 and FFmpeg; plain `cargo test` here stays the engine's.
+ default-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop-config", "desktop-ui", "policy", "traverse"]
+ exclude = ["vendor/sdl3-src"]
+diff --git a/protocol/client/Cargo.toml b/protocol/client/Cargo.toml
+index 352dd49..4cf3b79 100644
+--- a/protocol/client/Cargo.toml
++++ b/protocol/client/Cargo.toml
+@@ -45,7 +45,7 @@ libc = "0.2"
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(all(target_os = "linux", not(target_arch = "arm")))'.dependencies]
+ zbus = { version = "5.19", default-features = false, features = ["tokio", "blocking-api"] }
+ 
+ [lints]
+diff --git a/protocol/client/src/priority.rs b/protocol/client/src/priority.rs
+index cfbf104..618b977 100644
+--- a/protocol/client/src/priority.rs
++++ b/protocol/client/src/priority.rs
+@@ -408,7 +408,7 @@ pub fn raise_current_thread(level: ThreadLevel) -> io::Result<Option<Raised>> {
+         };
+         // The id of this thread, not the helper's that asks the services.
+         let tid = current_thread_id();
+-        #[cfg(target_os = "linux")]
++        #[cfg(all(target_os = "linux", not(target_arch = "arm")))]
+         let ask = |nice| {
+             realtime::broker()?
+                 .run(SERVICE_BUDGET, move || {
+@@ -416,8 +416,8 @@ pub fn raise_current_thread(level: ThreadLevel) -> io::Result<Option<Raised>> {
+                 })
+                 .and_then(|raised| raised)
+         };
+-        // Android apps have no D-Bus: setpriority only.
+-        #[cfg(not(target_os = "linux"))]
++        // Android apps and 32-bit ARM Linux (webOS TVs) have no D-Bus: setpriority only.
++        #[cfg(not(all(target_os = "linux", not(target_arch = "arm"))))]
+         let ask = |_| {
+             let _ = tid;
+             Err(Vec::new())
+@@ -626,7 +626,7 @@ fn current_thread_id() -> u64 {
+ 
+ /// The D-Bus services behind [`ask_services`]: one connection per bus, opened on the broker's
+ /// helper thread when a thread first needs it, and kept (a failure too).
+-#[cfg(target_os = "linux")]
++#[cfg(all(target_os = "linux", not(target_arch = "arm")))]
+ mod realtime;
+ 
+ #[cfg(windows)]
+diff --git a/protocol/webos-probe/Cargo.toml b/protocol/webos-probe/Cargo.toml
+new file mode 100644
+index 0000000..ebf8bb3
+--- /dev/null
++++ b/protocol/webos-probe/Cargo.toml
+@@ -0,0 +1,22 @@
++[package]
++name = "nightjar-webos-probe"
++description = "Testa o motor do Nightjar na TV webOS: pareia com um host Moonlight e lista os jogos"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++rust-version.workspace = true
++publish = false
++
++[[bin]]
++name = "webos-probe"
++path = "src/main.rs"
++
++[[bin]]
++name = "webos-stream"
++path = "src/bin/webos-stream.rs"
++
++[dependencies]
++nightjar-core = { path = "../client" }
++
++[lints]
++workspace = true
+diff --git a/protocol/webos-probe/src/bin/webos-stream.rs b/protocol/webos-probe/src/bin/webos-stream.rs
+new file mode 100644
+index 0000000..e835b09
+--- /dev/null
++++ b/protocol/webos-probe/src/bin/webos-stream.rs
+@@ -0,0 +1,359 @@
++//! webos-stream: inicia um jogo no host e recebe vídeo e áudio na TV, sem mostrar nada na tela.
++//! Mede quadros por segundo, taxa de vídeo, pacotes de áudio perdidos e uso de CPU, para
++//! saber se a TV aguenta a rede, a criptografia e a correção de perdas (FEC) do motor antes
++//! de ligar o decodificador da LG.
++//!
++//! Uso: webos-stream ENDERECO_DO_HOST[:PORTA_HTTP] [opções]
++//!   --app ID          jogo a iniciar (padrão: o primeiro da lista)
++//!   --codec h264|hevc (padrão: hevc)
++//!   --res LxA         (padrão: 1920x1080)
++//!   --fps N           (padrão: 60)
++//!   --kbps N          (padrão: 20000)
++//!   --seconds N       duração do teste (padrão: 20)
++//!   --encrypt-video   pede vídeo criptografado, para medir o custo do AES por software
++//!   --quit            fecha o app no host ao terminar
++//!   --dir PASTA       pasta de dados do webos-probe (padrão: nightjar-probe-data)
++//!
++//! Antes, rode o webos-probe uma vez, para parear e guardar o certificado do host.
++
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++use nightjar_core::hosts::IdentityStore;
++use nightjar_core::http::{
++    ClientIdentity, DEFAULT_HTTP_PORT, HostCapabilities, HostClient, LaunchRequest, random_ri_key,
++};
++use nightjar_core::sdp::{
++    AudioConfiguration, COLOR_RANGE_LIMITED, COLORSPACE_REC_709, ENCFLG_ALL, ENCFLG_AUDIO,
++    StreamConfig, StreamLocation, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265,
++};
++use nightjar_core::session::{
++    AudioRenderer, AudioSetup, DecodeStatus, HostInfo, Interrupt, Listener, Location, Session,
++    SessionConfig, Stage, VideoDecoder, VideoSetup,
++};
++use nightjar_core::video::{Frame, FrameType};
++
++#[derive(Default)]
++struct Counters {
++    frames: AtomicU64,
++    key_frames: AtomicU64,
++    video_bytes: AtomicU64,
++    audio_packets: AtomicU64,
++    audio_lost: AtomicU64,
++}
++
++/// Recebe cada quadro, conta e descarta; ainda não decodifica.
++struct CountingVideo(Arc<Counters>);
++
++impl VideoDecoder for CountingVideo {
++    fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
++        println!(
++            "vídeo negociado: formato 0x{:04x}, {}x{} a {} fps",
++            setup.format, setup.width, setup.height, setup.fps
++        );
++        Ok(())
++    }
++
++    fn submit(&mut self, frame: &Frame) -> DecodeStatus {
++        self.0.frames.fetch_add(1, Relaxed);
++        if matches!(frame.frame_type, FrameType::Idr) {
++            self.0.key_frames.fetch_add(1, Relaxed);
++        }
++        self.0
++            .video_bytes
++            .fetch_add(frame.data().len() as u64, Relaxed);
++        DecodeStatus::Ok
++    }
++}
++
++/// Conta os pacotes de áudio e os perdidos; não toca nada.
++struct CountingAudio(Arc<Counters>);
++
++impl AudioRenderer for CountingAudio {
++    fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
++        println!(
++            "áudio negociado: {} canais, pacotes de {} ms",
++            setup.configuration.channel_count, setup.packet_duration_ms
++        );
++        Ok(())
++    }
++
++    fn play(&mut self, packet: Option<&[u8]>) {
++        match packet {
++            Some(_) => self.0.audio_packets.fetch_add(1, Relaxed),
++            None => self.0.audio_lost.fetch_add(1, Relaxed),
++        };
++    }
++}
++
++struct Log;
++
++impl Listener for Log {
++    fn stage_starting(&self, stage: Stage) {
++        println!("etapa: {}", stage.name());
++    }
++    fn stage_failed(&self, stage: Stage, error: i32) {
++        println!("FALHOU na etapa {} (código {error})", stage.name());
++    }
++    fn connection_terminated(&self, error: i32) {
++        println!("conexão encerrada (código {error})");
++    }
++    fn log(&self, message: &str) {
++        println!("[motor] {message}");
++    }
++}
++
++struct Options {
++    target: String,
++    app: Option<i32>,
++    format: u32,
++    width: i32,
++    height: i32,
++    fps: i32,
++    kbps: i32,
++    seconds: u64,
++    encrypt_video: bool,
++    quit: bool,
++    dir: PathBuf,
++}
++
++fn parse_options() -> Result<Options, String> {
++    let mut args = std::env::args().skip(1);
++    let target = args.next().ok_or("uso: webos-stream ENDERECO_DO_HOST[:PORTA_HTTP] [opções]")?;
++    let mut o = Options {
++        target,
++        app: None,
++        format: VIDEO_FORMAT_H265,
++        width: 1920,
++        height: 1080,
++        fps: 60,
++        kbps: 20000,
++        seconds: 20,
++        encrypt_video: false,
++        quit: false,
++        dir: PathBuf::from("nightjar-probe-data"),
++    };
++    while let Some(flag) = args.next() {
++        let mut value = |name: &str| args.next().ok_or(format!("{name} precisa de um valor"));
++        match flag.as_str() {
++            "--app" => o.app = Some(value("--app")?.parse().map_err(|_| "--app inválido")?),
++            "--codec" => {
++                o.format = match value("--codec")?.as_str() {
++                    "h264" => VIDEO_FORMAT_H264,
++                    "hevc" => VIDEO_FORMAT_H265,
++                    other => return Err(format!("codec desconhecido: {other}")),
++                }
++            }
++            "--res" => {
++                let text = value("--res")?;
++                let (w, h) = text.split_once('x').ok_or("--res deve ser LxA, como 1920x1080")?;
++                o.width = w.parse().map_err(|_| "--res inválido")?;
++                o.height = h.parse().map_err(|_| "--res inválido")?;
++            }
++            "--fps" => o.fps = value("--fps")?.parse().map_err(|_| "--fps inválido")?,
++            "--kbps" => o.kbps = value("--kbps")?.parse().map_err(|_| "--kbps inválido")?,
++            "--seconds" => {
++                o.seconds = value("--seconds")?.parse().map_err(|_| "--seconds inválido")?
++            }
++            "--encrypt-video" => o.encrypt_video = true,
++            "--quit" => o.quit = true,
++            "--dir" => o.dir = PathBuf::from(value("--dir")?),
++            other => return Err(format!("opção desconhecida: {other}")),
++        }
++    }
++    Ok(o)
++}
++
++/// Tempo de CPU deste processo (usuário + sistema), em ticks de 1/100 s.
++fn cpu_ticks() -> u64 {
++    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
++        return 0;
++    };
++    // Depois do nome do processo (entre parênteses) vêm os campos 3 em diante; utime e stime
++    // são os campos 14 e 15.
++    let Some((_, rest)) = stat.rsplit_once(") ") else {
++        return 0;
++    };
++    let fields: Vec<&str> = rest.split_whitespace().collect();
++    let get = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++    get(11) + get(12)
++}
++
++fn main() {
++    std::process::exit(match run() {
++        Ok(()) => 0,
++        Err(message) => {
++            eprintln!("erro: {message}");
++            1
++        }
++    });
++}
++
++fn run() -> Result<(), String> {
++    let o = parse_options()?;
++    let (address, port) = match o.target.split_once(':') {
++        Some((host, port)) if !port.contains(':') => (
++            host.to_owned(),
++            port.parse::<u16>().map_err(|_| format!("porta inválida: {port}"))?,
++        ),
++        _ => (o.target.clone(), DEFAULT_HTTP_PORT),
++    };
++
++    let loaded = IdentityStore::open(&o.dir).load_or_create(None, None, None)?;
++    let identity = ClientIdentity::from_pem(
++        loaded.unique_id.clone(),
++        &loaded.certificate_pem,
++        &loaded.private_key_pem,
++    )
++    .map_err(|e| e.to_string())?;
++
++    let cert_path = o.dir.join("host-cert.pem");
++    let cert = std::fs::read_to_string(&cert_path)
++        .map_err(|_| "sem certificado do host: rode o webos-probe antes, para parear".to_string())?;
++    let client = HostClient::new(&address, port, Arc::new(identity))
++        .map_err(|e| e.to_string())?
++        .with_device_name("LG webOS")
++        .with_server_certificate_pem(&cert)
++        .map_err(|e| e.to_string())?;
++
++    let info = client.server_info_http(true).map_err(|e| e.to_string())?;
++    if !info.paired {
++        return Err("o host diz que esta TV não está pareada: rode o webos-probe".into());
++    }
++    println!("host: {} ({}:{})", info.hostname, address, port);
++
++    let capabilities =
++        HostCapabilities::from_server_info_xml(&info.raw).map_err(|e| e.to_string())?;
++    let apps = client.app_list(&capabilities).map_err(|e| e.to_string())?;
++    let app = match o.app {
++        Some(id) => apps.iter().find(|a| a.id == id).ok_or(format!("não há app com id {id}"))?,
++        None => apps.first().ok_or("o host não lista nenhum app")?,
++    };
++    println!("app: [{}] {}", app.id, app.name);
++
++    // Chave e id da entrada remota: o mesmo par vai no launch e na configuração do stream.
++    let ri_key = random_ri_key();
++    let ri_key_id = (i32::from_be_bytes(random_ri_key()[..4].try_into().expect("4 bytes"))) & 0x7fff_ffff;
++
++    let mut stream = StreamConfig {
++        width: o.width,
++        height: o.height,
++        fps: o.fps,
++        bitrate_kbps: o.kbps,
++        location: StreamLocation::Local,
++        audio: AudioConfiguration::STEREO,
++        supported_video_formats: o.format,
++        color_space: COLORSPACE_REC_709,
++        color_range: COLOR_RANGE_LIMITED,
++        // Sem AES rápido na TV, o vídeo vai sem criptografia (a LAN é a sua); o áudio sempre vai
++        // criptografado.
++        encryption_flags: if o.encrypt_video { ENCFLG_ALL } else { ENCFLG_AUDIO },
++        ..Default::default()
++    };
++    stream.remote_input_aes_key = ri_key;
++    stream.remote_input_aes_iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
++
++    let request = LaunchRequest {
++        app_id: app.id,
++        width: o.width as u32,
++        height: o.height as u32,
++        fps: o.fps as u32,
++        audio: AudioConfiguration::STEREO,
++        ri_key,
++        ri_key_id,
++        ..Default::default()
++    };
++    let launched = client
++        .launch(&request, &info)
++        .map_err(|e| e.to_string())?
++        .ok_or("o host recusou iniciar o app")?;
++
++    let host = HostInfo {
++        address: address.clone(),
++        app_version: info.app_version.clone().unwrap_or_default(),
++        rtsp_session_url: launched.rtsp_session_url,
++        server_codec_mode_support: info.trusted_codec_mode_support(),
++    };
++    let config = SessionConfig {
++        stream,
++        location: Location::Local,
++        ..Default::default()
++    };
++
++    let counters = Arc::new(Counters::default());
++    let interrupt = Interrupt::default();
++    println!(
++        "iniciando o stream: {}x{} a {} fps, {} kbps, vídeo {}",
++        o.width,
++        o.height,
++        o.fps,
++        o.kbps,
++        if o.encrypt_video { "criptografado" } else { "sem criptografia" }
++    );
++    let session = Session::start(
++        &host,
++        config,
++        Box::new(CountingVideo(counters.clone())),
++        Box::new(CountingAudio(counters.clone())),
++        Arc::new(Log),
++        &interrupt,
++    )
++    .map_err(|e| format!("falha ao iniciar o stream: {e}"))?;
++    println!("stream no ar por {} s\n", o.seconds);
++
++    let started = Instant::now();
++    let (mut last_frames, mut last_bytes, mut last_cpu) = (0u64, 0u64, cpu_ticks());
++    for second in 1..=o.seconds {
++        std::thread::sleep(Duration::from_secs(1));
++        let frames = counters.frames.load(Relaxed);
++        let bytes = counters.video_bytes.load(Relaxed);
++        let cpu = cpu_ticks();
++        println!(
++            "{second:>3}s  {:>3} fps  {:>5.1} Mbps  áudio {} (perdidos {})  CPU {}%",
++            frames - last_frames,
++            (bytes - last_bytes) as f64 * 8.0 / 1_000_000.0,
++            counters.audio_packets.load(Relaxed),
++            counters.audio_lost.load(Relaxed),
++            cpu - last_cpu,
++        );
++        (last_frames, last_bytes, last_cpu) = (frames, bytes, cpu);
++        if second % 5 == 0 {
++            println!("      {:?}", session.stats().video);
++        }
++    }
++
++    let elapsed = started.elapsed().as_secs_f64();
++    let stats = session.stats();
++    println!("\nresumo em {elapsed:.1} s:");
++    println!(
++        "  quadros: {} ({:.1} fps), chaves: {}",
++        counters.frames.load(Relaxed),
++        counters.frames.load(Relaxed) as f64 / elapsed,
++        counters.key_frames.load(Relaxed)
++    );
++    println!(
++        "  vídeo médio: {:.1} Mbps",
++        counters.video_bytes.load(Relaxed) as f64 * 8.0 / 1_000_000.0 / elapsed
++    );
++    println!(
++        "  áudio: {} pacotes, {} perdidos",
++        counters.audio_packets.load(Relaxed),
++        counters.audio_lost.load(Relaxed)
++    );
++    println!(
++        "  pedidos de IDR: {}, filas estouradas: {}, RTT: {:?}",
++        stats.frames_need_idr, stats.decode_queue_overflows, stats.rtt
++    );
++    println!("  {:?}", stats.video);
++
++    session.stop();
++    if o.quit {
++        let _ = client.cancel();
++        println!("app fechado no host.");
++    } else {
++        println!("o app continua aberto no host (use --quit para fechá-lo).");
++    }
++    Ok(())
++}
+diff --git a/protocol/webos-probe/src/main.rs b/protocol/webos-probe/src/main.rs
+new file mode 100644
+index 0000000..0a14385
+--- /dev/null
++++ b/protocol/webos-probe/src/main.rs
+@@ -0,0 +1,123 @@
++//! webos-probe: pareia a TV com um host Moonlight (Rubylight, Sunshine, Apollo) e lista os jogos.
++//!
++//! Uso: webos-probe ENDERECO_DO_HOST[:PORTA_HTTP] [PASTA_DE_DADOS]
++//!
++//! A porta HTTP padrão é a do Moonlight (47989); o host Rubylight usa a 47985, por exemplo
++//! `webos-probe 192.168.31.7:47985`.
++//!
++//! Na primeira execução gera a identidade do cliente e um PIN de 4 dígitos, que você digita no
++//! host; depois guarda o certificado do host na pasta de dados e, nas próximas vezes, só lista
++//! os jogos.
++
++use std::path::PathBuf;
++use std::sync::Arc;
++
++use nightjar_core::hosts::IdentityStore;
++use nightjar_core::hosts::pairing::random_pin;
++use nightjar_core::http::{
++    ClientIdentity, DEFAULT_HTTP_PORT, HostCapabilities, HostClient, PairResult,
++};
++
++fn main() {
++    std::process::exit(match run() {
++        Ok(()) => 0,
++        Err(message) => {
++            eprintln!("erro: {message}");
++            1
++        }
++    });
++}
++
++fn run() -> Result<(), String> {
++    let mut args = std::env::args().skip(1);
++    let target = args
++        .next()
++        .ok_or("uso: webos-probe ENDERECO_DO_HOST[:PORTA_HTTP] [PASTA_DE_DADOS]")?;
++    // "ip:porta" quando há um único ':' (um endereço IPv6 tem vários e fica como está).
++    let (address, port) = match target.split_once(':') {
++        Some((host, port)) if !port.contains(':') => (
++            host.to_owned(),
++            port.parse::<u16>()
++                .map_err(|_| format!("porta inválida: {port}"))?,
++        ),
++        _ => (target.clone(), DEFAULT_HTTP_PORT),
++    };
++    let dir = PathBuf::from(args.next().unwrap_or_else(|| "nightjar-probe-data".into()));
++    std::fs::create_dir_all(&dir).map_err(|e| format!("pasta {}: {e}", dir.display()))?;
++
++    // A identidade do cliente (certificado + chave) fica em identity.json na pasta de dados.
++    let loaded = IdentityStore::open(&dir).load_or_create(None, None, None)?;
++    let identity = ClientIdentity::from_pem(
++        loaded.unique_id.clone(),
++        &loaded.certificate_pem,
++        &loaded.private_key_pem,
++    )
++    .map_err(|e| e.to_string())?;
++    println!("cliente: {}", loaded.unique_id);
++
++    println!("conectando a {address}:{port}");
++    let mut client = HostClient::new(&address, port, Arc::new(identity))
++        .map_err(|e| e.to_string())?
++        .with_device_name("LG webOS");
++
++    // O certificado do host, guardado no pareamento anterior.
++    let cert_path = dir.join("host-cert.pem");
++    if let Ok(pem) = std::fs::read_to_string(&cert_path) {
++        client = client
++            .with_server_certificate_pem(&pem)
++            .map_err(|e| e.to_string())?;
++    }
++
++    let info = client.server_info_http(true).map_err(|e| e.to_string())?;
++    println!("host: {} (id {})", info.hostname, info.unique_id);
++    println!(
++        "versão: {}  GPU: {}",
++        info.app_version.as_deref().unwrap_or("?"),
++        info.gpu_type.as_deref().unwrap_or("?")
++    );
++    println!(
++        "porta HTTPS: {}  estado: {}  pareado: {}",
++        info.https_port, info.state, info.paired
++    );
++    println!(
++        "codecs (máscara): {}  bitrate pelo host: {} ({} kbps)",
++        info.server_codec_mode_support, info.encoder_bitrate_supported, info.encoder_bitrate_kbps
++    );
++
++    if !info.paired || client.server_certificate_pem().is_none() {
++        if info.paired {
++            println!("o host diz que já há um pareamento, mas não temos o certificado dele; refazendo.");
++            println!("(se falhar, remova o cliente 'LG webOS' na tela de pareamento do host)");
++        }
++        let pin = random_pin();
++        println!("\nDigite este PIN no host: {pin}");
++        println!("(aguardando você digitar...)\n");
++        match client.pair(&info, &pin).map_err(|e| e.to_string())? {
++            PairResult::Paired {
++                server_certificate_pem,
++            } => {
++                std::fs::write(&cert_path, &server_certificate_pem)
++                    .map_err(|e| format!("salvar certificado: {e}"))?;
++                client = client
++                    .with_server_certificate_pem(&server_certificate_pem)
++                    .map_err(|e| e.to_string())?;
++                println!("pareado com sucesso.");
++            }
++            PairResult::PinWrong => return Err("o host recusou o PIN".into()),
++            PairResult::AlreadyInProgress => {
++                return Err("já existe um pareamento em andamento no host".into());
++            }
++            PairResult::Failed(_) => return Err("o host recusou o pareamento".into()),
++        }
++    }
++
++    let capabilities =
++        HostCapabilities::from_server_info_xml(&info.raw).map_err(|e| e.to_string())?;
++    let apps = client.app_list(&capabilities).map_err(|e| e.to_string())?;
++    println!("\n{} jogos/apps:", apps.len());
++    for app in &apps {
++        let hdr = if app.hdr_supported { " (HDR)" } else { "" };
++        println!("  [{}] {}{}", app.id, app.name, hdr);
++    }
++    Ok(())
++}

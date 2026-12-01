@@ -1,0 +1,58 @@
+name: webOS build
+
+# Compila o motor do Nightjar para a LG 65UK6500 (webOS 4.4, ARM 32 bits, glibc 2.24).
+# Roda sozinho quando engine.patch ou este arquivo mudam, e também pelo botão "Run workflow".
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "engine.patch"
+      - ".github/workflows/webos.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Isola o zbus (D-Bus) no ARM 32 bits: a TV não tem D-Bus.
+      - name: Aplicar engine.patch
+        run: git apply --check engine.patch && git apply engine.patch
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabi
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Instalar o Zig
+        # Sem sudo: o Zig grava arquivos da glibc dentro da própria pasta e precisa poder escrever nela.
+        run: pip3 install --user --break-system-packages ziglang
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: protocol
+
+      # ".2.24" fixa a glibc em 2.24, a da TV.
+      - name: Compilar o webos-probe e o webos-stream para a TV
+        working-directory: protocol
+        run: cargo zigbuild --release --target armv7-unknown-linux-gnueabi.2.24 -p nightjar-webos-probe
+
+      # Confere que os binários são ARM 32 bits e não pedem uma glibc mais nova que a 2.24.
+      - name: Conferir os binários
+        run: |
+          for b in webos-probe webos-stream; do
+            f=protocol/target/armv7-unknown-linux-gnueabi/release/$b
+            echo "== $b"
+            file "$f"
+            readelf -V "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -3
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webos-tools
+          path: |
+            protocol/target/armv7-unknown-linux-gnueabi/release/webos-probe
+            protocol/target/armv7-unknown-linux-gnueabi/release/webos-stream

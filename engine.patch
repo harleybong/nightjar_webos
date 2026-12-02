@@ -85,10 +85,10 @@ index 0000000..ebf8bb3
 +workspace = true
 diff --git a/protocol/webos-probe/src/bin/webos-stream.rs b/protocol/webos-probe/src/bin/webos-stream.rs
 new file mode 100644
-index 0000000..e835b09
+index 0000000..7d5745f
 --- /dev/null
 +++ b/protocol/webos-probe/src/bin/webos-stream.rs
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,367 @@
 +//! webos-stream: inicia um jogo no host e recebe vídeo e áudio na TV, sem mostrar nada na tela.
 +//! Mede quadros por segundo, taxa de vídeo, pacotes de áudio perdidos e uso de CPU, para
 +//! saber se a TV aguenta a rede, a criptografia e a correção de perdas (FEC) do motor antes
@@ -309,10 +309,18 @@ index 0000000..e835b09
 +        .with_server_certificate_pem(&cert)
 +        .map_err(|e| e.to_string())?;
 +
-+    let info = client.server_info_http(true).map_err(|e| e.to_string())?;
-+    if !info.paired {
-+        return Err("o host diz que esta TV não está pareada: rode o webos-probe".into());
-+    }
++    // O serverinfo por HTTP simples sempre diz "não pareado"; o estado verdadeiro vem do HTTPS.
++    // O primeiro pedido só descobre a porta HTTPS do host.
++    client.server_info_http(true).map_err(|e| e.to_string())?;
++    let info = match client.server_info_https() {
++        Ok(secure) if secure.paired => secure,
++        Ok(_) => return Err("o host diz que esta TV não está pareada: rode o webos-probe".into()),
++        Err(e) => {
++            return Err(format!(
++                "não consegui falar em HTTPS com o host ({e}); rode o webos-probe para parear de novo"
++            ));
++        }
++    };
 +    println!("host: {} ({}:{})", info.hostname, address, port);
 +
 +    let capabilities =
@@ -450,10 +458,10 @@ index 0000000..e835b09
 +}
 diff --git a/protocol/webos-probe/src/main.rs b/protocol/webos-probe/src/main.rs
 new file mode 100644
-index 0000000..0a14385
+index 0000000..b8d17a5
 --- /dev/null
 +++ b/protocol/webos-probe/src/main.rs
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,136 @@
 +//! webos-probe: pareia a TV com um host Moonlight (Rubylight, Sunshine, Apollo) e lista os jogos.
 +//!
 +//! Uso: webos-probe ENDERECO_DO_HOST[:PORTA_HTTP] [PASTA_DE_DADOS]
@@ -524,7 +532,20 @@ index 0000000..0a14385
 +            .map_err(|e| e.to_string())?;
 +    }
 +
-+    let info = client.server_info_http(true).map_err(|e| e.to_string())?;
++    // O serverinfo por HTTP simples sempre diz "não pareado"; só o HTTPS com o certificado
++    // guardado mostra o estado verdadeiro.
++    let mut info = client.server_info_http(true).map_err(|e| e.to_string())?;
++    let mut paired = false;
++    let had_cert = client.server_certificate_pem().is_some();
++    if had_cert {
++        match client.server_info_https() {
++            Ok(secure) => {
++                paired = secure.paired;
++                info = secure;
++            }
++            Err(e) => println!("aviso: HTTPS com o certificado salvo falhou ({e})"),
++        }
++    }
 +    println!("host: {} (id {})", info.hostname, info.unique_id);
 +    println!(
 +        "versão: {}  GPU: {}",
@@ -533,16 +554,16 @@ index 0000000..0a14385
 +    );
 +    println!(
 +        "porta HTTPS: {}  estado: {}  pareado: {}",
-+        info.https_port, info.state, info.paired
++        info.https_port, info.state, paired
 +    );
 +    println!(
 +        "codecs (máscara): {}  bitrate pelo host: {} ({} kbps)",
 +        info.server_codec_mode_support, info.encoder_bitrate_supported, info.encoder_bitrate_kbps
 +    );
 +
-+    if !info.paired || client.server_certificate_pem().is_none() {
-+        if info.paired {
-+            println!("o host diz que já há um pareamento, mas não temos o certificado dele; refazendo.");
++    if !paired {
++        if had_cert {
++            println!("o certificado salvo não funcionou com este host; refazendo o pareamento.");
 +            println!("(se falhar, remova o cliente 'LG webOS' na tela de pareamento do host)");
 +        }
 +        let pin = random_pin();

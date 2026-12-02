@@ -463,10 +463,10 @@ index 0000000..7d5745f
 +}
 diff --git a/protocol/webos-probe/src/bin/webos-view.rs b/protocol/webos-probe/src/bin/webos-view.rs
 new file mode 100644
-index 0000000..06cd111
+index 0000000..d8bebac
 --- /dev/null
 +++ b/protocol/webos-probe/src/bin/webos-view.rs
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,800 @@
 +//! webos-view: como o webos-stream, mas manda o vídeo ao decodificador de hardware da LG (NDL
 +//! DirectMedia) para a imagem aparecer na TV. O áudio ainda é só contado, sem tocar.
 +//!
@@ -479,6 +479,11 @@ index 0000000..06cd111
 +//!   --appid ID      id de aplicativo passado ao NDL (padrão: com.nightjar.webos)
 +//!   --area X,Y,L,A  área da tela para o vídeo (padrão: 0,0,1920,1080)
 +//!   --state N       estado de app passado ao NDL: 0 = primeiro plano (padrão), 1 = segundo plano
++//!   --window        cria uma janela transparente de tela cheia (SDL2 da própria TV), para o
++//!                   vídeo de hardware aparecer por baixo dela; é o padrão quando o app é
++//!                   iniciado pelo gerenciador de aplicativos
++//!   --no-window     não cria janela, mesmo em modo app
++//!   --sdl-flags N   flags do SDL_CreateWindow (padrão: 7 = tela cheia, OpenGL, visível)
 +//!   --hevc          experimento: pede HEVC e abre o NDL com o tipo 2 (a API do webOS 4 só
 +//!                   documenta H.264, o padrão aqui)
 +//!   --quit          fecha o app no host ao terminar
@@ -505,6 +510,28 @@ index 0000000..06cd111
 +    SessionConfig, Stage, VideoDecoder, VideoSetup,
 +};
 +use nightjar_core::video::Frame;
++
++/// Registro próprio: a biblioteca de vídeo da LG mexe na saída padrão do processo e as mensagens
++/// do programa se perdiam. Em modo app elas vão direto para /tmp/webos-view.out.
++static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
++
++fn say_line(line: &str) {
++    use std::io::Write;
++    if let Ok(mut guard) = LOG.lock() {
++        if let Some(file) = guard.as_mut() {
++            let _ = writeln!(file, "{line}");
++            let _ = file.flush();
++            return;
++        }
++    }
++    println!("{line}");
++}
++
++macro_rules! say {
++    ($($arg:tt)*) => {
++        say_line(&format!($($arg)*))
++    };
++}
 +
 +// ---- NDL DirectMedia (API 1, webOS 4), carregada em tempo de execução --------------------
 +
@@ -586,13 +613,136 @@ index 0000000..06cd111
 +    }
 +}
 +
++// ---- janela transparente (SDL2 do sistema da TV, carregada em tempo de execução) ----------
++
++fn open_library(name: &str) -> Result<*mut c_void, String> {
++    let c_name = CString::new(name).map_err(|e| e.to_string())?;
++    let handle = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW) };
++    if handle.is_null() {
++        let error = unsafe { libc::dlerror() };
++        let text = if error.is_null() {
++            "?".to_owned()
++        } else {
++            unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned()
++        };
++        return Err(format!("não consegui carregar {name}: {text}"));
++    }
++    Ok(handle)
++}
++
++/// Janela de tela cheia com fundo transparente. O vídeo decodificado pelo NDL é desenhado num
++/// plano de hardware por baixo da janela do app, então ela precisa existir (senão a TV segue
++/// mostrando a tela de abertura do app) e ter alfa zero para o vídeo aparecer.
++struct SdlWindow {
++    window: *mut c_void,
++    context: *mut c_void,
++    swap: unsafe extern "C" fn(*mut c_void),
++    pump: unsafe extern "C" fn(),
++    clear_color: unsafe extern "C" fn(f32, f32, f32, f32),
++    clear: unsafe extern "C" fn(u32),
++    destroy_window: unsafe extern "C" fn(*mut c_void),
++    delete_context: unsafe extern "C" fn(*mut c_void),
++    quit: unsafe extern "C" fn(),
++}
++
++impl SdlWindow {
++    fn open(flags: u32) -> Result<SdlWindow, String> {
++        let lib = open_library("libSDL2-2.0.so.0")?;
++        let init: unsafe extern "C" fn(u32) -> c_int = symbol(lib, "SDL_Init")?;
++        let set_attribute: unsafe extern "C" fn(c_int, c_int) -> c_int =
++            symbol(lib, "SDL_GL_SetAttribute")?;
++        let create_window: unsafe extern "C" fn(
++            *const c_char,
++            c_int,
++            c_int,
++            c_int,
++            c_int,
++            u32,
++        ) -> *mut c_void = symbol(lib, "SDL_CreateWindow")?;
++        let create_context: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
++            symbol(lib, "SDL_GL_CreateContext")?;
++        let get_proc: unsafe extern "C" fn(*const c_char) -> *mut c_void =
++            symbol(lib, "SDL_GL_GetProcAddress")?;
++        let get_error: unsafe extern "C" fn() -> *const c_char = symbol(lib, "SDL_GetError")?;
++        let error = move || -> String {
++            let pointer = unsafe { get_error() };
++            if pointer.is_null() {
++                "?".to_owned()
++            } else {
++                unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned()
++            }
++        };
++
++        // SDL_INIT_VIDEO
++        if unsafe { init(0x20) } != 0 {
++            return Err(format!("SDL_Init: {}", error()));
++        }
++        // Cores de 8 bits com alfa, buffer duplo, OpenGL ES 2.0.
++        for (attribute, value) in [(0, 8), (1, 8), (2, 8), (3, 8), (5, 1), (17, 2), (18, 0), (21, 4)]
++        {
++            unsafe { set_attribute(attribute, value) };
++        }
++        let title = CString::new("Nightjar").map_err(|e| e.to_string())?;
++        let window = unsafe { create_window(title.as_ptr(), 0, 0, 1920, 1080, flags) };
++        if window.is_null() {
++            return Err(format!("SDL_CreateWindow: {}", error()));
++        }
++        let context = unsafe { create_context(window) };
++        if context.is_null() {
++            return Err(format!("SDL_GL_CreateContext: {}", error()));
++        }
++        let gl = |name: &str| -> Result<*mut c_void, String> {
++            let c_name = CString::new(name).map_err(|e| e.to_string())?;
++            let pointer = unsafe { get_proc(c_name.as_ptr()) };
++            if pointer.is_null() {
++                Err(format!("função GL {name} não encontrada"))
++            } else {
++                Ok(pointer)
++            }
++        };
++        let clear_color_pointer = gl("glClearColor")?;
++        let clear_pointer = gl("glClear")?;
++        Ok(SdlWindow {
++            window,
++            context,
++            swap: symbol(lib, "SDL_GL_SwapWindow")?,
++            pump: symbol(lib, "SDL_PumpEvents")?,
++            clear_color: unsafe { std::mem::transmute_copy(&clear_color_pointer) },
++            clear: unsafe { std::mem::transmute_copy(&clear_pointer) },
++            destroy_window: symbol(lib, "SDL_DestroyWindow")?,
++            delete_context: symbol(lib, "SDL_GL_DeleteContext")?,
++            quit: symbol(lib, "SDL_Quit")?,
++        })
++    }
++
++    /// Pinta um quadro totalmente transparente e processa os eventos do sistema.
++    fn draw(&self) {
++        unsafe {
++            (self.clear_color)(0.0, 0.0, 0.0, 0.0);
++            (self.clear)(0x4000); // GL_COLOR_BUFFER_BIT
++            (self.swap)(self.window);
++            (self.pump)();
++        }
++    }
++}
++
++impl Drop for SdlWindow {
++    fn drop(&mut self) {
++        unsafe {
++            (self.delete_context)(self.context);
++            (self.destroy_window)(self.window);
++            (self.quit)();
++        }
++    }
++}
++
 +extern "C" fn resource_released(kind: *const c_char) {
 +    let text = if kind.is_null() {
 +        String::from("?")
 +    } else {
 +        unsafe { CStr::from_ptr(kind) }.to_string_lossy().into_owned()
 +    };
-+    println!("[ndl] a TV pediu o recurso de volta: {text}");
++    say!("[ndl] a TV pediu o recurso de volta: {text}");
 +}
 +
 +// ---- contadores e decodificador --------------------------------------------------------
@@ -624,7 +774,7 @@ index 0000000..06cd111
 +                (ndl.close)();
 +                (ndl.quit)();
 +            }
-+            println!("[ndl] vídeo fechado e recurso liberado");
++            say!("[ndl] vídeo fechado e recurso liberado");
 +        }
 +    }
 +}
@@ -637,18 +787,18 @@ index 0000000..06cd111
 +
 +impl VideoDecoder for NdlVideo {
 +    fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
-+        println!(
++        say!(
 +            "vídeo negociado: formato 0x{:04x}, {}x{} a {} fps",
 +            setup.format, setup.width, setup.height, setup.fps
 +        );
 +        let ndl = Ndl::load().map_err(|e| {
-+            println!("[ndl] {e}");
++            say!("[ndl] {e}");
 +            -1
 +        })?;
 +        let app_id = CString::new(self.app_id.clone()).map_err(|_| -2)?;
 +        let result = unsafe { (ndl.init)(app_id.as_ptr(), Some(resource_released)) };
 +        if result != 0 {
-+            println!(
++            say!(
 +                "[ndl] NDL_DirectMediaInit('{}') falhou ({result}): {}",
 +                self.app_id,
 +                ndl.last_error()
@@ -659,9 +809,9 @@ index 0000000..06cd111
 +        // app instalado, é este aviso que diz isso a ele.
 +        if let Some(set_state) = ndl.set_state {
 +            let result = unsafe { set_state(self.app_state) };
-+            println!("[ndl] NDL_DirectMediaSetAppState({}) devolveu {result}", self.app_state);
++            say!("[ndl] NDL_DirectMediaSetAppState({}) devolveu {result}", self.app_state);
 +        } else {
-+            println!("[ndl] esta TV não tem NDL_DirectMediaSetAppState");
++            say!("[ndl] esta TV não tem NDL_DirectMediaSetAppState");
 +        }
 +        let mut info = VideoInfo {
 +            width: setup.width,
@@ -670,7 +820,7 @@ index 0000000..06cd111
 +        };
 +        let result = unsafe { (ndl.open)(&mut info) };
 +        if result != 0 {
-+            println!(
++            say!(
 +                "[ndl] NDL_DirectVideoOpen falhou ({result}): {}",
 +                ndl.last_error()
 +            );
@@ -680,12 +830,12 @@ index 0000000..06cd111
 +        let (x, y, w, h) = self.area;
 +        let result = unsafe { (ndl.set_area)(x, y, w, h) };
 +        if result != 0 {
-+            println!(
++            say!(
 +                "[ndl] aviso: NDL_DirectVideoSetArea({x},{y},{w},{h}) deu {result}: {}",
 +                ndl.last_error()
 +            );
 +        }
-+        println!("[ndl] decodificador de hardware aberto ({}x{})", info.width, info.height);
++        say!("[ndl] decodificador de hardware aberto ({}x{})", info.width, info.height);
 +        self.ndl = Some(ndl);
 +        Ok(())
 +    }
@@ -706,7 +856,7 @@ index 0000000..06cd111
 +            self.counters.play_errors.fetch_add(1, Relaxed);
 +            if self.errors_logged < 5 {
 +                self.errors_logged += 1;
-+                println!(
++                say!(
 +                    "[ndl] NDL_DirectVideoPlay deu {result}: {}",
 +                    ndl.last_error()
 +                );
@@ -724,7 +874,7 @@ index 0000000..06cd111
 +
 +impl AudioRenderer for CountingAudio {
 +    fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
-+        println!(
++        say!(
 +            "áudio negociado: {} canais, pacotes de {} ms (ainda sem som)",
 +            setup.configuration.channel_count, setup.packet_duration_ms
 +        );
@@ -743,16 +893,16 @@ index 0000000..06cd111
 +
 +impl Listener for Log {
 +    fn stage_starting(&self, stage: Stage) {
-+        println!("etapa: {}", stage.name());
++        say!("etapa: {}", stage.name());
 +    }
 +    fn stage_failed(&self, stage: Stage, error: i32) {
-+        println!("FALHOU na etapa {} (código {error})", stage.name());
++        say!("FALHOU na etapa {} (código {error})", stage.name());
 +    }
 +    fn connection_terminated(&self, error: i32) {
-+        println!("conexão encerrada (código {error})");
++        say!("conexão encerrada (código {error})");
 +    }
 +    fn log(&self, message: &str) {
-+        println!("[motor] {message}");
++        say!("[motor] {message}");
 +    }
 +}
 +
@@ -770,6 +920,8 @@ index 0000000..06cd111
 +    area: Option<(i32, i32, i32, i32)>,
 +    hevc: bool,
 +    app_state: c_int,
++    window: Option<bool>,
++    sdl_flags: u32,
 +    quit: bool,
 +    dir: PathBuf,
 +}
@@ -791,6 +943,8 @@ index 0000000..06cd111
 +        area: None,
 +        hevc: false,
 +        app_state: 0,
++        window: None,
++        sdl_flags: 7,
 +        quit: false,
 +        dir: PathBuf::from("nightjar-probe-data"),
 +    };
@@ -823,6 +977,11 @@ index 0000000..06cd111
 +                o.area = Some((parts[0], parts[1], parts[2], parts[3]));
 +            }
 +            "--hevc" => o.hevc = true,
++            "--window" => o.window = Some(true),
++            "--no-window" => o.window = Some(false),
++            "--sdl-flags" => {
++                o.sdl_flags = value("--sdl-flags")?.parse().map_err(|_| "--sdl-flags inválido")?
++            }
 +            "--state" => {
 +                o.app_state = value("--state")?.parse().map_err(|_| "--state inválido")?
 +            }
@@ -849,7 +1008,8 @@ index 0000000..06cd111
 +
 +/// Modo app: quando o gerenciador de aplicativos da TV inicia este programa (sem argumentos, ou
 +/// com o JSON dos parâmetros de lançamento), os argumentos vêm de /tmp/webos-view.args e a
-+/// saída vai para /tmp/webos-view.log, porque um app não tem terminal.
++/// saída vai para /tmp/webos-view.out (e a das bibliotecas da LG para /tmp/webos-view.log),
++/// porque um app não tem terminal.
 +fn app_mode_args() -> Option<Vec<String>> {
 +    let args: Vec<String> = std::env::args().skip(1).collect();
 +    if !(args.is_empty() || args[0].starts_with('{')) {
@@ -870,7 +1030,17 @@ index 0000000..06cd111
 +            }
 +        }
 +    }
-+    println!("modo app: lançado pelo gerenciador de aplicativos");
++    if let Ok(file) = std::fs::OpenOptions::new()
++        .create(true)
++        .write(true)
++        .truncate(true)
++        .open("/tmp/webos-view.out")
++    {
++        if let Ok(mut guard) = LOG.lock() {
++            *guard = Some(file);
++        }
++    }
++    say!("modo app: lançado pelo gerenciador de aplicativos");
 +    let text = std::fs::read_to_string("/tmp/webos-view.args").unwrap_or_default();
 +    Some(text.split_whitespace().map(String::from).collect())
 +}
@@ -885,14 +1055,16 @@ index 0000000..06cd111
 +    std::process::exit(match run() {
 +        Ok(()) => 0,
 +        Err(message) => {
-+            eprintln!("erro: {message}");
++            say!("erro: {message}");
 +            1
 +        }
 +    });
 +}
 +
 +fn run() -> Result<(), String> {
-+    let args = app_mode_args().unwrap_or_else(|| std::env::args().skip(1).collect());
++    let from_app = app_mode_args();
++    let app_mode = from_app.is_some();
++    let args = from_app.unwrap_or_else(|| std::env::args().skip(1).collect());
 +    let o = parse_options(args)?;
 +    // Ctrl+C e kill encerram o laço abaixo, para o NDL ser liberado: um processo que morre sem
 +    // fechar o vídeo pode deixar o decodificador da TV ocupado.
@@ -900,6 +1072,24 @@ index 0000000..06cd111
 +        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
 +        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
 +    }
++
++    // A janela vem antes de tudo: é ela que tira a TV da tela de abertura do app e põe o app em
++    // primeiro plano para o decodificador.
++    let window = if o.window.unwrap_or(app_mode) {
++        match SdlWindow::open(o.sdl_flags) {
++            Ok(window) => {
++                window.draw();
++                say!("janela transparente criada (flags {})", o.sdl_flags);
++                Some(window)
++            }
++            Err(e) => {
++                say!("aviso: sem janela: {e}");
++                None
++            }
++        }
++    } else {
++        None
++    };
 +
 +    let (address, port) = match o.target.split_once(':') {
 +        Some((host, port)) if !port.contains(':') => (
@@ -937,7 +1127,7 @@ index 0000000..06cd111
 +            ));
 +        }
 +    };
-+    println!("host: {} ({}:{})", info.hostname, address, port);
++    say!("host: {} ({}:{})", info.hostname, address, port);
 +
 +    let capabilities =
 +        HostCapabilities::from_server_info_xml(&info.raw).map_err(|e| e.to_string())?;
@@ -946,7 +1136,7 @@ index 0000000..06cd111
 +        Some(id) => apps.iter().find(|a| a.id == id).ok_or(format!("não há app com id {id}"))?,
 +        None => apps.first().ok_or("o host não lista nenhum app")?,
 +    };
-+    println!("app: [{}] {}", app.id, app.name);
++    say!("app: [{}] {}", app.id, app.name);
 +
 +    let ri_key = random_ri_key();
 +    let ri_key_id =
@@ -997,7 +1187,7 @@ index 0000000..06cd111
 +
 +    let counters = Arc::new(Counters::default());
 +    let interrupt = Interrupt::default();
-+    println!(
++    say!(
 +        "iniciando o stream: {}x{} a {} fps, {} kbps, {}",
 +        o.width,
 +        o.height,
@@ -1023,22 +1213,25 @@ index 0000000..06cd111
 +        &interrupt,
 +    )
 +    .map_err(|e| format!("falha ao iniciar o stream: {e}"))?;
-+    println!("stream no ar por {} s (Ctrl+C encerra antes)\n", o.seconds);
++    say!("stream no ar por {} s (Ctrl+C encerra antes)\n", o.seconds);
 +
 +    let started = Instant::now();
 +    let (mut last_frames, mut last_bytes, mut last_cpu) = (0u64, 0u64, cpu_ticks());
 +    'tempo: for second in 1..=o.seconds {
-+        for _ in 0..10 {
++        for _ in 0..30 {
 +            if STOP.load(Relaxed) {
-+                println!("interrompido; encerrando...");
++                say!("interrompido; encerrando...");
 +                break 'tempo;
 +            }
-+            std::thread::sleep(Duration::from_millis(100));
++            std::thread::sleep(Duration::from_millis(33));
++            if let Some(window) = &window {
++                window.draw();
++            }
 +        }
 +        let frames = counters.frames.load(Relaxed);
 +        let bytes = counters.video_bytes.load(Relaxed);
 +        let cpu = cpu_ticks();
-+        println!(
++        say!(
 +            "{second:>3}s  {:>3} fps  {:>5.1} Mbps  erros NDL {}  áudio {} (perdidos {})  CPU {}%",
 +            frames - last_frames,
 +            (bytes - last_bytes) as f64 * 8.0 / 1_000_000.0,
@@ -1052,25 +1245,25 @@ index 0000000..06cd111
 +
 +    let elapsed = started.elapsed().as_secs_f64();
 +    let stats = session.stats();
-+    println!("\nresumo em {elapsed:.1} s:");
-+    println!(
++    say!("\nresumo em {elapsed:.1} s:");
++    say!(
 +        "  quadros enviados ao NDL: {} ({:.1} fps), erros do NDL: {}",
 +        counters.frames.load(Relaxed),
 +        counters.frames.load(Relaxed) as f64 / elapsed,
 +        counters.play_errors.load(Relaxed)
 +    );
-+    println!(
++    say!(
 +        "  pedidos de IDR: {}, RTT: {:?}",
 +        stats.frames_need_idr, stats.rtt
 +    );
-+    println!("  {:?}", stats.video);
++    say!("  {:?}", stats.video);
 +
 +    session.stop();
 +    if o.quit {
 +        let _ = client.cancel();
-+        println!("app fechado no host.");
++        say!("app fechado no host.");
 +    } else {
-+        println!("o app continua aberto no host (use --quit para fechá-lo).");
++        say!("o app continua aberto no host (use --quit para fechá-lo).");
 +    }
 +    Ok(())
 +}

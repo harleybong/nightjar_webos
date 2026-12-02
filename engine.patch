@@ -57,10 +57,10 @@ index cfbf104..618b977 100644
  #[cfg(windows)]
 diff --git a/protocol/webos-probe/Cargo.toml b/protocol/webos-probe/Cargo.toml
 new file mode 100644
-index 0000000..ebf8bb3
+index 0000000..de480fd
 --- /dev/null
 +++ b/protocol/webos-probe/Cargo.toml
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,27 @@
 +[package]
 +name = "nightjar-webos-probe"
 +description = "Testa o motor do Nightjar na TV webOS: pareia com um host Moonlight e lista os jogos"
@@ -78,8 +78,13 @@ index 0000000..ebf8bb3
 +name = "webos-stream"
 +path = "src/bin/webos-stream.rs"
 +
++[[bin]]
++name = "webos-view"
++path = "src/bin/webos-view.rs"
++
 +[dependencies]
 +nightjar-core = { path = "../client" }
++libc = "0.2"
 +
 +[lints]
 +workspace = true
@@ -444,6 +449,570 @@ index 0000000..7d5745f
 +    println!(
 +        "  pedidos de IDR: {}, filas estouradas: {}, RTT: {:?}",
 +        stats.frames_need_idr, stats.decode_queue_overflows, stats.rtt
++    );
++    println!("  {:?}", stats.video);
++
++    session.stop();
++    if o.quit {
++        let _ = client.cancel();
++        println!("app fechado no host.");
++    } else {
++        println!("o app continua aberto no host (use --quit para fechá-lo).");
++    }
++    Ok(())
++}
+diff --git a/protocol/webos-probe/src/bin/webos-view.rs b/protocol/webos-probe/src/bin/webos-view.rs
+new file mode 100644
+index 0000000..56bd0cb
+--- /dev/null
++++ b/protocol/webos-probe/src/bin/webos-view.rs
+@@ -0,0 +1,558 @@
++//! webos-view: como o webos-stream, mas manda o vídeo ao decodificador de hardware da LG (NDL
++//! DirectMedia) para a imagem aparecer na TV. O áudio ainda é só contado, sem tocar.
++//!
++//! Uso: webos-view ENDERECO_DO_HOST[:PORTA_HTTP] [opções]
++//!   --app ID        jogo a iniciar (padrão: o primeiro da lista)
++//!   --res LxA       (padrão: 1920x1080)
++//!   --fps N         (padrão: 60)
++//!   --kbps N        (padrão: 20000)
++//!   --seconds N     duração (padrão: 60); Ctrl+C encerra antes, liberando o NDL
++//!   --appid ID      id de aplicativo passado ao NDL (padrão: com.nightjar.webos)
++//!   --area X,Y,L,A  área da tela para o vídeo (padrão: 0,0,1920,1080)
++//!   --hevc          experimento: pede HEVC e abre o NDL com o tipo 2 (a API do webOS 4 só
++//!                   documenta H.264, o padrão aqui)
++//!   --quit          fecha o app no host ao terminar
++//!   --dir PASTA     pasta de dados do webos-probe (padrão: nightjar-probe-data)
++//!
++//! Antes, rode o webos-probe uma vez, para parear e guardar o certificado do host.
++
++use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++use nightjar_core::hosts::IdentityStore;
++use nightjar_core::http::{
++    ClientIdentity, DEFAULT_HTTP_PORT, HostCapabilities, HostClient, LaunchRequest, random_ri_key,
++};
++use nightjar_core::sdp::{
++    AudioConfiguration, COLOR_RANGE_LIMITED, COLORSPACE_REC_709, ENCFLG_AUDIO, StreamConfig,
++    StreamLocation, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265,
++};
++use nightjar_core::session::{
++    AudioRenderer, AudioSetup, DecodeStatus, HostInfo, Interrupt, Listener, Location, Session,
++    SessionConfig, Stage, VideoDecoder, VideoSetup,
++};
++use nightjar_core::video::Frame;
++
++// ---- NDL DirectMedia (API 1, webOS 4), carregada em tempo de execução --------------------
++
++type ReleaseCallback = unsafe extern "C" fn(*const c_char);
++type InitFn = unsafe extern "C" fn(*const c_char, Option<ReleaseCallback>) -> c_int;
++type NoArgFn = unsafe extern "C" fn() -> c_int;
++type ErrorFn = unsafe extern "C" fn() -> *const c_char;
++type OpenFn = unsafe extern "C" fn(*mut VideoInfo) -> c_int;
++type PlayFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_int;
++type AreaFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int) -> c_int;
++
++/// `NDL_DIRECTVIDEO_DATA_INFO_T`: `source` é 1 para H.264.
++#[repr(C)]
++struct VideoInfo {
++    width: c_int,
++    height: c_int,
++    source: c_int,
++}
++
++struct Ndl {
++    init: InitFn,
++    quit: NoArgFn,
++    error: ErrorFn,
++    open: OpenFn,
++    play: PlayFn,
++    close: NoArgFn,
++    stop: NoArgFn,
++    set_area: AreaFn,
++}
++
++// Só ponteiros de função de uma biblioteca que fica carregada até o fim do processo.
++unsafe impl Send for Ndl {}
++
++fn symbol<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
++    let c_name = CString::new(name).map_err(|e| e.to_string())?;
++    let pointer = unsafe { libc::dlsym(handle, c_name.as_ptr()) };
++    if pointer.is_null() {
++        return Err(format!("símbolo {name} não encontrado"));
++    }
++    Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&pointer) })
++}
++
++impl Ndl {
++    fn load() -> Result<Ndl, String> {
++        let library = CString::new("libNDL_directmedia.so.1").map_err(|e| e.to_string())?;
++        let handle = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW) };
++        if handle.is_null() {
++            let error = unsafe { libc::dlerror() };
++            let text = if error.is_null() {
++                "?".to_owned()
++            } else {
++                unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned()
++            };
++            return Err(format!("não consegui carregar libNDL_directmedia.so.1: {text}"));
++        }
++        Ok(Ndl {
++            init: symbol(handle, "NDL_DirectMediaInit")?,
++            quit: symbol(handle, "NDL_DirectMediaQuit")?,
++            error: symbol(handle, "NDL_DirectMediaGetError")?,
++            open: symbol(handle, "NDL_DirectVideoOpen")?,
++            play: symbol(handle, "NDL_DirectVideoPlay")?,
++            close: symbol(handle, "NDL_DirectVideoClose")?,
++            stop: symbol(handle, "NDL_DirectVideoStop")?,
++            set_area: symbol(handle, "NDL_DirectVideoSetArea")?,
++        })
++    }
++
++    fn last_error(&self) -> String {
++        let pointer = unsafe { (self.error)() };
++        if pointer.is_null() {
++            "?".to_owned()
++        } else {
++            unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned()
++        }
++    }
++}
++
++extern "C" fn resource_released(kind: *const c_char) {
++    let text = if kind.is_null() {
++        String::from("?")
++    } else {
++        unsafe { CStr::from_ptr(kind) }.to_string_lossy().into_owned()
++    };
++    println!("[ndl] a TV pediu o recurso de volta: {text}");
++}
++
++// ---- contadores e decodificador --------------------------------------------------------
++
++#[derive(Default)]
++struct Counters {
++    frames: AtomicU64,
++    play_errors: AtomicU64,
++    video_bytes: AtomicU64,
++    audio_packets: AtomicU64,
++    audio_lost: AtomicU64,
++}
++
++struct NdlVideo {
++    app_id: String,
++    area: (i32, i32, i32, i32),
++    hevc: bool,
++    counters: Arc<Counters>,
++    ndl: Option<Ndl>,
++    errors_logged: u32,
++}
++
++impl NdlVideo {
++    fn release(&mut self) {
++        if let Some(ndl) = self.ndl.take() {
++            unsafe {
++                (ndl.stop)();
++                (ndl.close)();
++                (ndl.quit)();
++            }
++            println!("[ndl] vídeo fechado e recurso liberado");
++        }
++    }
++}
++
++impl Drop for NdlVideo {
++    fn drop(&mut self) {
++        self.release();
++    }
++}
++
++impl VideoDecoder for NdlVideo {
++    fn setup(&mut self, setup: &VideoSetup) -> Result<(), i32> {
++        println!(
++            "vídeo negociado: formato 0x{:04x}, {}x{} a {} fps",
++            setup.format, setup.width, setup.height, setup.fps
++        );
++        let ndl = Ndl::load().map_err(|e| {
++            println!("[ndl] {e}");
++            -1
++        })?;
++        let app_id = CString::new(self.app_id.clone()).map_err(|_| -2)?;
++        let result = unsafe { (ndl.init)(app_id.as_ptr(), Some(resource_released)) };
++        if result != 0 {
++            println!(
++                "[ndl] NDL_DirectMediaInit('{}') falhou ({result}): {}",
++                self.app_id,
++                ndl.last_error()
++            );
++            return Err(-3);
++        }
++        let mut info = VideoInfo {
++            width: setup.width,
++            height: setup.height,
++            source: if self.hevc { 2 } else { 1 },
++        };
++        let result = unsafe { (ndl.open)(&mut info) };
++        if result != 0 {
++            println!(
++                "[ndl] NDL_DirectVideoOpen falhou ({result}): {}",
++                ndl.last_error()
++            );
++            unsafe { (ndl.quit)() };
++            return Err(-4);
++        }
++        let (x, y, w, h) = self.area;
++        let result = unsafe { (ndl.set_area)(x, y, w, h) };
++        if result != 0 {
++            println!(
++                "[ndl] aviso: NDL_DirectVideoSetArea({x},{y},{w},{h}) deu {result}: {}",
++                ndl.last_error()
++            );
++        }
++        println!("[ndl] decodificador de hardware aberto ({}x{})", info.width, info.height);
++        self.ndl = Some(ndl);
++        Ok(())
++    }
++
++    fn submit(&mut self, frame: &Frame) -> DecodeStatus {
++        let Some(ndl) = &self.ndl else {
++            return DecodeStatus::Ok;
++        };
++        // O quadro inteiro (com os conjuntos de parâmetros no começo dos quadros-chave), em
++        // Annex B, como o host o envia.
++        let data = frame.data();
++        let result = unsafe { (ndl.play)(data.as_ptr() as *mut c_void, data.len() as c_uint) };
++        self.counters.frames.fetch_add(1, Relaxed);
++        self.counters
++            .video_bytes
++            .fetch_add(data.len() as u64, Relaxed);
++        if result != 0 {
++            self.counters.play_errors.fetch_add(1, Relaxed);
++            if self.errors_logged < 5 {
++                self.errors_logged += 1;
++                println!(
++                    "[ndl] NDL_DirectVideoPlay deu {result}: {}",
++                    ndl.last_error()
++                );
++            }
++        }
++        DecodeStatus::Ok
++    }
++
++    fn cleanup(&mut self) {
++        self.release();
++    }
++}
++
++struct CountingAudio(Arc<Counters>);
++
++impl AudioRenderer for CountingAudio {
++    fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
++        println!(
++            "áudio negociado: {} canais, pacotes de {} ms (ainda sem som)",
++            setup.configuration.channel_count, setup.packet_duration_ms
++        );
++        Ok(())
++    }
++
++    fn play(&mut self, packet: Option<&[u8]>) {
++        match packet {
++            Some(_) => self.0.audio_packets.fetch_add(1, Relaxed),
++            None => self.0.audio_lost.fetch_add(1, Relaxed),
++        };
++    }
++}
++
++struct Log;
++
++impl Listener for Log {
++    fn stage_starting(&self, stage: Stage) {
++        println!("etapa: {}", stage.name());
++    }
++    fn stage_failed(&self, stage: Stage, error: i32) {
++        println!("FALHOU na etapa {} (código {error})", stage.name());
++    }
++    fn connection_terminated(&self, error: i32) {
++        println!("conexão encerrada (código {error})");
++    }
++    fn log(&self, message: &str) {
++        println!("[motor] {message}");
++    }
++}
++
++// ---- opções e programa principal -------------------------------------------------------
++
++struct Options {
++    target: String,
++    app: Option<i32>,
++    width: i32,
++    height: i32,
++    fps: i32,
++    kbps: i32,
++    seconds: u64,
++    ndl_app_id: String,
++    area: Option<(i32, i32, i32, i32)>,
++    hevc: bool,
++    quit: bool,
++    dir: PathBuf,
++}
++
++fn parse_options() -> Result<Options, String> {
++    let mut args = std::env::args().skip(1);
++    let target = args
++        .next()
++        .ok_or("uso: webos-view ENDERECO_DO_HOST[:PORTA_HTTP] [opções]")?;
++    let mut o = Options {
++        target,
++        app: None,
++        width: 1920,
++        height: 1080,
++        fps: 60,
++        kbps: 20000,
++        seconds: 60,
++        ndl_app_id: "com.nightjar.webos".into(),
++        area: None,
++        hevc: false,
++        quit: false,
++        dir: PathBuf::from("nightjar-probe-data"),
++    };
++    while let Some(flag) = args.next() {
++        let mut value = |name: &str| args.next().ok_or(format!("{name} precisa de um valor"));
++        match flag.as_str() {
++            "--app" => o.app = Some(value("--app")?.parse().map_err(|_| "--app inválido")?),
++            "--res" => {
++                let text = value("--res")?;
++                let (w, h) = text.split_once('x').ok_or("--res deve ser LxA, como 1920x1080")?;
++                o.width = w.parse().map_err(|_| "--res inválido")?;
++                o.height = h.parse().map_err(|_| "--res inválido")?;
++            }
++            "--fps" => o.fps = value("--fps")?.parse().map_err(|_| "--fps inválido")?,
++            "--kbps" => o.kbps = value("--kbps")?.parse().map_err(|_| "--kbps inválido")?,
++            "--seconds" => {
++                o.seconds = value("--seconds")?.parse().map_err(|_| "--seconds inválido")?
++            }
++            "--appid" => o.ndl_app_id = value("--appid")?,
++            "--area" => {
++                let text = value("--area")?;
++                let parts: Vec<i32> = text
++                    .split(',')
++                    .map(|p| p.trim().parse::<i32>())
++                    .collect::<Result<_, _>>()
++                    .map_err(|_| "--area deve ser X,Y,L,A")?;
++                if parts.len() != 4 {
++                    return Err("--area deve ser X,Y,L,A".into());
++                }
++                o.area = Some((parts[0], parts[1], parts[2], parts[3]));
++            }
++            "--hevc" => o.hevc = true,
++            "--quit" => o.quit = true,
++            "--dir" => o.dir = PathBuf::from(value("--dir")?),
++            other => return Err(format!("opção desconhecida: {other}")),
++        }
++    }
++    Ok(o)
++}
++
++/// Tempo de CPU deste processo (usuário + sistema), em ticks de 1/100 s.
++fn cpu_ticks() -> u64 {
++    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
++        return 0;
++    };
++    let Some((_, rest)) = stat.rsplit_once(") ") else {
++        return 0;
++    };
++    let fields: Vec<&str> = rest.split_whitespace().collect();
++    let get = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++    get(11) + get(12)
++}
++
++static STOP: AtomicBool = AtomicBool::new(false);
++
++extern "C" fn on_signal(_: c_int) {
++    STOP.store(true, Relaxed);
++}
++
++fn main() {
++    std::process::exit(match run() {
++        Ok(()) => 0,
++        Err(message) => {
++            eprintln!("erro: {message}");
++            1
++        }
++    });
++}
++
++fn run() -> Result<(), String> {
++    let o = parse_options()?;
++    // Ctrl+C e kill encerram o laço abaixo, para o NDL ser liberado: um processo que morre sem
++    // fechar o vídeo pode deixar o decodificador da TV ocupado.
++    unsafe {
++        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
++        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
++    }
++
++    let (address, port) = match o.target.split_once(':') {
++        Some((host, port)) if !port.contains(':') => (
++            host.to_owned(),
++            port.parse::<u16>().map_err(|_| format!("porta inválida: {port}"))?,
++        ),
++        _ => (o.target.clone(), DEFAULT_HTTP_PORT),
++    };
++
++    let loaded = IdentityStore::open(&o.dir).load_or_create(None, None, None)?;
++    let identity = ClientIdentity::from_pem(
++        loaded.unique_id.clone(),
++        &loaded.certificate_pem,
++        &loaded.private_key_pem,
++    )
++    .map_err(|e| e.to_string())?;
++
++    let cert_path = o.dir.join("host-cert.pem");
++    let cert = std::fs::read_to_string(&cert_path)
++        .map_err(|_| "sem certificado do host: rode o webos-probe antes, para parear".to_string())?;
++    let client = HostClient::new(&address, port, Arc::new(identity))
++        .map_err(|e| e.to_string())?
++        .with_device_name("LG webOS")
++        .with_server_certificate_pem(&cert)
++        .map_err(|e| e.to_string())?;
++
++    // O serverinfo por HTTP simples sempre diz "não pareado"; o estado verdadeiro vem do HTTPS.
++    client.server_info_http(true).map_err(|e| e.to_string())?;
++    let info = match client.server_info_https() {
++        Ok(secure) if secure.paired => secure,
++        Ok(_) => return Err("o host diz que esta TV não está pareada: rode o webos-probe".into()),
++        Err(e) => {
++            return Err(format!(
++                "não consegui falar em HTTPS com o host ({e}); rode o webos-probe para parear de novo"
++            ));
++        }
++    };
++    println!("host: {} ({}:{})", info.hostname, address, port);
++
++    let capabilities =
++        HostCapabilities::from_server_info_xml(&info.raw).map_err(|e| e.to_string())?;
++    let apps = client.app_list(&capabilities).map_err(|e| e.to_string())?;
++    let app = match o.app {
++        Some(id) => apps.iter().find(|a| a.id == id).ok_or(format!("não há app com id {id}"))?,
++        None => apps.first().ok_or("o host não lista nenhum app")?,
++    };
++    println!("app: [{}] {}", app.id, app.name);
++
++    let ri_key = random_ri_key();
++    let ri_key_id =
++        i32::from_be_bytes(random_ri_key()[..4].try_into().expect("4 bytes")) & 0x7fff_ffff;
++
++    let mut stream = StreamConfig {
++        width: o.width,
++        height: o.height,
++        fps: o.fps,
++        bitrate_kbps: o.kbps,
++        location: StreamLocation::Local,
++        audio: AudioConfiguration::STEREO,
++        supported_video_formats: if o.hevc { VIDEO_FORMAT_H265 } else { VIDEO_FORMAT_H264 },
++        color_space: COLORSPACE_REC_709,
++        color_range: COLOR_RANGE_LIMITED,
++        encryption_flags: ENCFLG_AUDIO,
++        ..Default::default()
++    };
++    stream.remote_input_aes_key = ri_key;
++    stream.remote_input_aes_iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
++
++    let request = LaunchRequest {
++        app_id: app.id,
++        width: o.width as u32,
++        height: o.height as u32,
++        fps: o.fps as u32,
++        audio: AudioConfiguration::STEREO,
++        ri_key,
++        ri_key_id,
++        ..Default::default()
++    };
++    let launched = client
++        .launch(&request, &info)
++        .map_err(|e| e.to_string())?
++        .ok_or("o host recusou iniciar o app")?;
++
++    let host = HostInfo {
++        address: address.clone(),
++        app_version: info.app_version.clone().unwrap_or_default(),
++        rtsp_session_url: launched.rtsp_session_url,
++        server_codec_mode_support: info.trusted_codec_mode_support(),
++    };
++    let config = SessionConfig {
++        stream,
++        location: Location::Local,
++        ..Default::default()
++    };
++
++    let counters = Arc::new(Counters::default());
++    let interrupt = Interrupt::default();
++    println!(
++        "iniciando o stream: {}x{} a {} fps, {} kbps, {}",
++        o.width,
++        o.height,
++        o.fps,
++        o.kbps,
++        if o.hevc { "HEVC (experimento)" } else { "H.264" }
++    );
++    let decoder = NdlVideo {
++        app_id: o.ndl_app_id.clone(),
++        area: o.area.unwrap_or((0, 0, 1920, 1080)),
++        hevc: o.hevc,
++        counters: counters.clone(),
++        ndl: None,
++        errors_logged: 0,
++    };
++    let session = Session::start(
++        &host,
++        config,
++        Box::new(decoder),
++        Box::new(CountingAudio(counters.clone())),
++        Arc::new(Log),
++        &interrupt,
++    )
++    .map_err(|e| format!("falha ao iniciar o stream: {e}"))?;
++    println!("stream no ar por {} s (Ctrl+C encerra antes)\n", o.seconds);
++
++    let started = Instant::now();
++    let (mut last_frames, mut last_bytes, mut last_cpu) = (0u64, 0u64, cpu_ticks());
++    'tempo: for second in 1..=o.seconds {
++        for _ in 0..10 {
++            if STOP.load(Relaxed) {
++                println!("interrompido; encerrando...");
++                break 'tempo;
++            }
++            std::thread::sleep(Duration::from_millis(100));
++        }
++        let frames = counters.frames.load(Relaxed);
++        let bytes = counters.video_bytes.load(Relaxed);
++        let cpu = cpu_ticks();
++        println!(
++            "{second:>3}s  {:>3} fps  {:>5.1} Mbps  erros NDL {}  áudio {} (perdidos {})  CPU {}%",
++            frames - last_frames,
++            (bytes - last_bytes) as f64 * 8.0 / 1_000_000.0,
++            counters.play_errors.load(Relaxed),
++            counters.audio_packets.load(Relaxed),
++            counters.audio_lost.load(Relaxed),
++            cpu - last_cpu,
++        );
++        (last_frames, last_bytes, last_cpu) = (frames, bytes, cpu);
++    }
++
++    let elapsed = started.elapsed().as_secs_f64();
++    let stats = session.stats();
++    println!("\nresumo em {elapsed:.1} s:");
++    println!(
++        "  quadros enviados ao NDL: {} ({:.1} fps), erros do NDL: {}",
++        counters.frames.load(Relaxed),
++        counters.frames.load(Relaxed) as f64 / elapsed,
++        counters.play_errors.load(Relaxed)
++    );
++    println!(
++        "  pedidos de IDR: {}, RTT: {:?}",
++        stats.frames_need_idr, stats.rtt
 +    );
 +    println!("  {:?}", stats.video);
 +

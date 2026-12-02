@@ -463,10 +463,10 @@ index 0000000..7d5745f
 +}
 diff --git a/protocol/webos-probe/src/bin/webos-view.rs b/protocol/webos-probe/src/bin/webos-view.rs
 new file mode 100644
-index 0000000..4c5540c
+index 0000000..06cd111
 --- /dev/null
 +++ b/protocol/webos-probe/src/bin/webos-view.rs
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,607 @@
 +//! webos-view: como o webos-stream, mas manda o vídeo ao decodificador de hardware da LG (NDL
 +//! DirectMedia) para a imagem aparecer na TV. O áudio ainda é só contado, sem tocar.
 +//!
@@ -774,8 +774,8 @@ index 0000000..4c5540c
 +    dir: PathBuf,
 +}
 +
-+fn parse_options() -> Result<Options, String> {
-+    let mut args = std::env::args().skip(1);
++fn parse_options(args: Vec<String>) -> Result<Options, String> {
++    let mut args = args.into_iter();
 +    let target = args
 +        .next()
 +        .ok_or("uso: webos-view ENDERECO_DO_HOST[:PORTA_HTTP] [opções]")?;
@@ -847,6 +847,34 @@ index 0000000..4c5540c
 +    get(11) + get(12)
 +}
 +
++/// Modo app: quando o gerenciador de aplicativos da TV inicia este programa (sem argumentos, ou
++/// com o JSON dos parâmetros de lançamento), os argumentos vêm de /tmp/webos-view.args e a
++/// saída vai para /tmp/webos-view.log, porque um app não tem terminal.
++fn app_mode_args() -> Option<Vec<String>> {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    if !(args.is_empty() || args[0].starts_with('{')) {
++        return None;
++    }
++    if let Ok(path) = CString::new("/tmp/webos-view.log") {
++        let fd = unsafe {
++            libc::open(
++                path.as_ptr(),
++                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
++                0o644,
++            )
++        };
++        if fd >= 0 {
++            unsafe {
++                libc::dup2(fd, 1);
++                libc::dup2(fd, 2);
++            }
++        }
++    }
++    println!("modo app: lançado pelo gerenciador de aplicativos");
++    let text = std::fs::read_to_string("/tmp/webos-view.args").unwrap_or_default();
++    Some(text.split_whitespace().map(String::from).collect())
++}
++
 +static STOP: AtomicBool = AtomicBool::new(false);
 +
 +extern "C" fn on_signal(_: c_int) {
@@ -864,7 +892,8 @@ index 0000000..4c5540c
 +}
 +
 +fn run() -> Result<(), String> {
-+    let o = parse_options()?;
++    let args = app_mode_args().unwrap_or_else(|| std::env::args().skip(1).collect());
++    let o = parse_options(args)?;
 +    // Ctrl+C e kill encerram o laço abaixo, para o NDL ser liberado: um processo que morre sem
 +    // fechar o vídeo pode deixar o decodificador da TV ocupado.
 +    unsafe {

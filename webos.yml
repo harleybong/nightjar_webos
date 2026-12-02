@@ -36,16 +36,18 @@ jobs:
           workspaces: protocol
 
       # ".2.24" fixa a glibc em 2.24, a da TV.
-      - name: Compilar o webos-probe e o webos-stream para a TV
+      - name: Compilar os programas de teste para a TV
         working-directory: protocol
         run: cargo zigbuild --release --target armv7-unknown-linux-gnueabi.2.24 -p nightjar-webos-probe
 
-      # Confere que os binários são ARM 32 bits e não pedem uma glibc mais nova que a 2.24.
-      - name: Conferir os binários
+      # Reúne todos os binários webos-* (os novos entram sozinhos) e confere que são ARM 32 bits
+      # e não pedem uma glibc mais nova que a 2.24.
+      - name: Reunir e conferir os binários
         run: |
-          for b in webos-probe webos-stream; do
-            f=protocol/target/armv7-unknown-linux-gnueabi/release/$b
-            echo "== $b"
+          mkdir dist
+          find protocol/target/armv7-unknown-linux-gnueabi/release -maxdepth 1 -type f -name 'webos-*' ! -name '*.d' -exec cp {} dist/ \;
+          for f in dist/*; do
+            echo "== $f"
             file "$f"
             readelf -V "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -3
           done
@@ -53,6 +55,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: webos-tools
-          path: |
-            protocol/target/armv7-unknown-linux-gnueabi/release/webos-probe
-            protocol/target/armv7-unknown-linux-gnueabi/release/webos-stream
+          path: dist/

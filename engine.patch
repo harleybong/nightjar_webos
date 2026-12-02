@@ -463,10 +463,10 @@ index 0000000..7d5745f
 +}
 diff --git a/protocol/webos-probe/src/bin/webos-view.rs b/protocol/webos-probe/src/bin/webos-view.rs
 new file mode 100644
-index 0000000..56bd0cb
+index 0000000..4c5540c
 --- /dev/null
 +++ b/protocol/webos-probe/src/bin/webos-view.rs
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,578 @@
 +//! webos-view: como o webos-stream, mas manda o vídeo ao decodificador de hardware da LG (NDL
 +//! DirectMedia) para a imagem aparecer na TV. O áudio ainda é só contado, sem tocar.
 +//!
@@ -478,6 +478,7 @@ index 0000000..56bd0cb
 +//!   --seconds N     duração (padrão: 60); Ctrl+C encerra antes, liberando o NDL
 +//!   --appid ID      id de aplicativo passado ao NDL (padrão: com.nightjar.webos)
 +//!   --area X,Y,L,A  área da tela para o vídeo (padrão: 0,0,1920,1080)
++//!   --state N       estado de app passado ao NDL: 0 = primeiro plano (padrão), 1 = segundo plano
 +//!   --hevc          experimento: pede HEVC e abre o NDL com o tipo 2 (a API do webOS 4 só
 +//!                   documenta H.264, o padrão aqui)
 +//!   --quit          fecha o app no host ao terminar
@@ -514,6 +515,7 @@ index 0000000..56bd0cb
 +type OpenFn = unsafe extern "C" fn(*mut VideoInfo) -> c_int;
 +type PlayFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_int;
 +type AreaFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int) -> c_int;
++type StateFn = unsafe extern "C" fn(c_int) -> c_int;
 +
 +/// `NDL_DIRECTVIDEO_DATA_INFO_T`: `source` é 1 para H.264.
 +#[repr(C)]
@@ -532,6 +534,8 @@ index 0000000..56bd0cb
 +    close: NoArgFn,
 +    stop: NoArgFn,
 +    set_area: AreaFn,
++    /// `NDL_DirectMediaSetAppState`: 0 = primeiro plano, 1 = segundo plano. Pode faltar.
++    set_state: Option<StateFn>,
 +}
 +
 +// Só ponteiros de função de uma biblioteca que fica carregada até o fim do processo.
@@ -568,6 +572,7 @@ index 0000000..56bd0cb
 +            close: symbol(handle, "NDL_DirectVideoClose")?,
 +            stop: symbol(handle, "NDL_DirectVideoStop")?,
 +            set_area: symbol(handle, "NDL_DirectVideoSetArea")?,
++            set_state: symbol(handle, "NDL_DirectMediaSetAppState").ok(),
 +        })
 +    }
 +
@@ -605,6 +610,7 @@ index 0000000..56bd0cb
 +    app_id: String,
 +    area: (i32, i32, i32, i32),
 +    hevc: bool,
++    app_state: c_int,
 +    counters: Arc<Counters>,
 +    ndl: Option<Ndl>,
 +    errors_logged: u32,
@@ -648,6 +654,14 @@ index 0000000..56bd0cb
 +                ndl.last_error()
 +            );
 +            return Err(-3);
++        }
++        // O servidor de mídia só entrega o decodificador a um app em primeiro plano; fora de um
++        // app instalado, é este aviso que diz isso a ele.
++        if let Some(set_state) = ndl.set_state {
++            let result = unsafe { set_state(self.app_state) };
++            println!("[ndl] NDL_DirectMediaSetAppState({}) devolveu {result}", self.app_state);
++        } else {
++            println!("[ndl] esta TV não tem NDL_DirectMediaSetAppState");
 +        }
 +        let mut info = VideoInfo {
 +            width: setup.width,
@@ -755,6 +769,7 @@ index 0000000..56bd0cb
 +    ndl_app_id: String,
 +    area: Option<(i32, i32, i32, i32)>,
 +    hevc: bool,
++    app_state: c_int,
 +    quit: bool,
 +    dir: PathBuf,
 +}
@@ -775,6 +790,7 @@ index 0000000..56bd0cb
 +        ndl_app_id: "com.nightjar.webos".into(),
 +        area: None,
 +        hevc: false,
++        app_state: 0,
 +        quit: false,
 +        dir: PathBuf::from("nightjar-probe-data"),
 +    };
@@ -807,6 +823,9 @@ index 0000000..56bd0cb
 +                o.area = Some((parts[0], parts[1], parts[2], parts[3]));
 +            }
 +            "--hevc" => o.hevc = true,
++            "--state" => {
++                o.app_state = value("--state")?.parse().map_err(|_| "--state inválido")?
++            }
 +            "--quit" => o.quit = true,
 +            "--dir" => o.dir = PathBuf::from(value("--dir")?),
 +            other => return Err(format!("opção desconhecida: {other}")),
@@ -961,6 +980,7 @@ index 0000000..56bd0cb
 +        app_id: o.ndl_app_id.clone(),
 +        area: o.area.unwrap_or((0, 0, 1920, 1080)),
 +        hevc: o.hevc,
++        app_state: o.app_state,
 +        counters: counters.clone(),
 +        ndl: None,
 +        errors_logged: 0,

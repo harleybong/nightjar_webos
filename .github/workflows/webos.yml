@@ -52,6 +52,48 @@ jobs:
             readelf -V "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -3
           done
 
+      # Pacote .ipk de teste: dá ao webos-view uma identidade de app instalado (com.nightjar.webos),
+      # que o servidor de mídia da TV parece exigir para abrir o decodificador.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Montar o .ipk de teste
+        run: |
+          mkdir -p ipk-app ipk-out
+          cp dist/webos-view ipk-app/webos-view
+          chmod +x ipk-app/webos-view
+          cat > ipk-app/appinfo.json <<'EOF'
+          {
+            "id": "com.nightjar.webos",
+            "version": "0.1.0",
+            "vendor": "nightjar-webos",
+            "type": "native",
+            "main": "webos-view",
+            "title": "Nightjar",
+            "icon": "icon.png",
+            "largeIcon": "largeIcon.png",
+            "requiredPermissions": ["time.query", "activity.operation"]
+          }
+          EOF
+          python3 - <<'EOF'
+          import struct, zlib
+          def png(path, size):
+              row = b"\x00" + bytes([40, 60, 110]) * size
+              raw = row * size
+              def chunk(tag, data):
+                  body = tag + data
+                  return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
+              data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+              open(path, "wb").write(data)
+          png("ipk-app/icon.png", 80)
+          png("ipk-app/largeIcon.png", 130)
+          EOF
+          npm install -g @webos-tools/cli
+          ares-package --no-minify ipk-app --outdir ipk-out
+          ls -la ipk-out
+          cp ipk-out/*.ipk dist/
+
       - uses: actions/upload-artifact@v4
         with:
           name: webos-tools

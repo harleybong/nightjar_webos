@@ -57,10 +57,10 @@ index cfbf104..618b977 100644
  #[cfg(windows)]
 diff --git a/protocol/webos-probe/Cargo.toml b/protocol/webos-probe/Cargo.toml
 new file mode 100644
-index 0000000..de480fd
+index 0000000..301a4f6
 --- /dev/null
 +++ b/protocol/webos-probe/Cargo.toml
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,29 @@
 +[package]
 +name = "nightjar-webos-probe"
 +description = "Testa o motor do Nightjar na TV webOS: pareia com um host Moonlight e lista os jogos"
@@ -85,6 +85,8 @@ index 0000000..de480fd
 +[dependencies]
 +nightjar-core = { path = "../client" }
 +libc = "0.2"
++egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
++egui_glow = { version = "0.37", default-features = false }
 +
 +[lints]
 +workspace = true
@@ -463,10 +465,10 @@ index 0000000..7d5745f
 +}
 diff --git a/protocol/webos-probe/src/bin/webos-view.rs b/protocol/webos-probe/src/bin/webos-view.rs
 new file mode 100644
-index 0000000..e7fc933
+index 0000000..79f9dc9
 --- /dev/null
 +++ b/protocol/webos-probe/src/bin/webos-view.rs
-@@ -0,0 +1,1091 @@
+@@ -0,0 +1,1351 @@
 +//! webos-view: como o webos-stream, mas manda o vídeo ao decodificador de hardware da LG (NDL
 +//! DirectMedia) para a imagem aparecer na TV. O áudio ainda é só contado, sem tocar.
 +//!
@@ -487,6 +489,8 @@ index 0000000..e7fc933
 +//!   --no-audio      não toca o áudio (só conta os pacotes), se o som der problema
 +//!   --hevc          experimento: pede HEVC e abre o NDL com o tipo 2 (a API do webOS 4 só
 +//!                   documenta H.264, o padrão aqui)
++//!   --home          mostra a Home com os jogos do host (controle remoto) em vez de iniciar um
++//!                   jogo direto; Voltar durante o stream volta à Home
 +//!   --replace       se o host já tem outro app rodando, fecha esse app e inicia o pedido
 +//!   --quit          fecha o app no host ao terminar
 +//!   --dir PASTA     pasta de dados do webos-probe (padrão: nightjar-probe-data)
@@ -496,7 +500,7 @@ index 0000000..e7fc933
 +use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 +use std::path::PathBuf;
 +use std::sync::Arc;
-+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 +use std::time::{Duration, Instant};
 +
 +use nightjar_core::hosts::IdentityStore;
@@ -635,11 +639,40 @@ index 0000000..e7fc933
 +/// Janela de tela cheia com fundo transparente. O vídeo decodificado pelo NDL é desenhado num
 +/// plano de hardware por baixo da janela do app, então ela precisa existir (senão a TV segue
 +/// mostrando a tela de abertura do app) e ter alfa zero para o vídeo aparecer.
++/// `SDL_Event`: uma união de 56 bytes, lida aqui byte a byte.
++#[repr(C, align(8))]
++struct SdlEvent {
++    data: [u8; 56],
++}
++
++/// O que a interface precisa saber das entradas da TV (controle remoto, teclado).
++enum Input {
++    Quit,
++    Key { sym: i32, repeat: bool },
++}
++
++// Teclas do SDL (SDL_Keycode).
++const KEY_UP: i32 = 0x4000_0052;
++const KEY_DOWN: i32 = 0x4000_0051;
++const KEY_LEFT: i32 = 0x4000_0050;
++const KEY_RIGHT: i32 = 0x4000_004f;
++const KEY_RETURN: i32 = 0x0d;
++const KEY_KP_ENTER: i32 = 0x4000_0058;
++const KEY_SPACE: i32 = 0x20;
++
++/// Voltar: Esc, Backspace, AC Back do Android/SDL e o código 461 do controle remoto da LG.
++fn is_back(sym: i32) -> bool {
++    matches!(sym, 0x1b | 0x08 | 0x4000_010e | 461)
++}
++
++static EVENTS_LOGGED: AtomicU32 = AtomicU32::new(0);
++
 +struct SdlWindow {
 +    window: *mut c_void,
 +    context: *mut c_void,
 +    swap: unsafe extern "C" fn(*mut c_void),
-+    pump: unsafe extern "C" fn(),
++    poll: unsafe extern "C" fn(*mut SdlEvent) -> c_int,
++    get_proc: unsafe extern "C" fn(*const c_char) -> *mut c_void,
 +    clear_color: unsafe extern "C" fn(f32, f32, f32, f32),
 +    clear: unsafe extern "C" fn(u32),
 +    destroy_window: unsafe extern "C" fn(*mut c_void),
@@ -708,7 +741,8 @@ index 0000000..e7fc933
 +            window,
 +            context,
 +            swap: symbol(lib, "SDL_GL_SwapWindow")?,
-+            pump: symbol(lib, "SDL_PumpEvents")?,
++            poll: symbol(lib, "SDL_PollEvent")?,
++            get_proc,
 +            clear_color: unsafe { std::mem::transmute_copy(&clear_color_pointer) },
 +            clear: unsafe { std::mem::transmute_copy(&clear_pointer) },
 +            destroy_window: symbol(lib, "SDL_DestroyWindow")?,
@@ -717,14 +751,65 @@ index 0000000..e7fc933
 +        })
 +    }
 +
-+    /// Pinta um quadro totalmente transparente e processa os eventos do sistema.
-+    fn draw(&self) {
++    /// Pinta um quadro totalmente transparente e devolve as entradas recebidas.
++    fn draw(&self) -> Vec<Input> {
 +        unsafe {
 +            (self.clear_color)(0.0, 0.0, 0.0, 0.0);
 +            (self.clear)(0x4000); // GL_COLOR_BUFFER_BIT
 +            (self.swap)(self.window);
-+            (self.pump)();
 +        }
++        self.poll_events()
++    }
++
++    /// Mostra o que a interface acabou de pintar.
++    fn swap_only(&self) {
++        unsafe { (self.swap)(self.window) };
++    }
++
++    fn proc_address(&self, name: &str) -> *const c_void {
++        match CString::new(name) {
++            Ok(c_name) => unsafe { (self.get_proc)(c_name.as_ptr()) as *const c_void },
++            Err(_) => std::ptr::null(),
++        }
++    }
++
++    /// Esvazia a fila de eventos do SDL. As teclas pressionadas vão para o registro, para
++    /// descobrirmos os códigos do controle remoto.
++    fn poll_events(&self) -> Vec<Input> {
++        let mut inputs = Vec::new();
++        let mut event = SdlEvent { data: [0; 56] };
++        while unsafe { (self.poll)(&mut event) } != 0 {
++            let int = |from: usize| {
++                i32::from_ne_bytes([
++                    event.data[from],
++                    event.data[from + 1],
++                    event.data[from + 2],
++                    event.data[from + 3],
++                ])
++            };
++            let kind = int(0) as u32;
++            match kind {
++                0x100 => inputs.push(Input::Quit),
++                // SDL_KEYDOWN: repeat no byte 13, scancode em 16 e sym (keycode) em 20.
++                0x300 => {
++                    let repeat = event.data[13] != 0;
++                    let scancode = int(16);
++                    let sym = int(20);
++                    if !repeat {
++                        say!("[tecla] sym=0x{sym:08x} scancode={scancode}");
++                    }
++                    inputs.push(Input::Key { sym, repeat });
++                }
++                // Janela, movimento do ponteiro, tecla solta e texto: sem registro.
++                0x200 | 0x400 | 0x301 | 0x303 | 0x304 => {}
++                other => {
++                    if EVENTS_LOGGED.fetch_add(1, Relaxed) < 60 {
++                        say!("[evento] tipo 0x{other:x}");
++                    }
++                }
++            }
++        }
++        inputs
 +    }
 +}
 +
@@ -1167,7 +1252,7 @@ index 0000000..e7fc933
 +    }
 +    fn connection_terminated(&self, error: i32) {
 +        say!("conexão encerrada pelo host (código {error})");
-+        STOP.store(true, Relaxed);
++        ENDED.store(true, Relaxed);
 +    }
 +    fn log(&self, message: &str) {
 +        say!("[motor] {message}");
@@ -1188,6 +1273,7 @@ index 0000000..e7fc933
 +    area: Option<(i32, i32, i32, i32)>,
 +    hevc: bool,
 +    audio: bool,
++    home: bool,
 +    replace: bool,
 +    app_state: c_int,
 +    window: Option<bool>,
@@ -1213,6 +1299,7 @@ index 0000000..e7fc933
 +        area: None,
 +        hevc: false,
 +        audio: true,
++        home: false,
 +        replace: false,
 +        app_state: 0,
 +        window: None,
@@ -1251,6 +1338,7 @@ index 0000000..e7fc933
 +            "--hevc" => o.hevc = true,
 +            "--no-audio" => o.audio = false,
 +            "--replace" => o.replace = true,
++            "--home" => o.home = true,
 +            "--window" => o.window = Some(true),
 +            "--no-window" => o.window = Some(false),
 +            "--sdl-flags" => {
@@ -1265,6 +1353,137 @@ index 0000000..e7fc933
 +        }
 +    }
 +    Ok(o)
++}
++
++// ---- Home: a lista de jogos do host, desenhada com egui e navegada pelo controle remoto -------
++
++struct HomeUi {
++    context: egui::Context,
++    painter: egui_glow::Painter,
++    started: Instant,
++}
++
++impl HomeUi {
++    fn new(window: &SdlWindow) -> Result<HomeUi, String> {
++        let gl = unsafe {
++            egui_glow::glow::Context::from_loader_function(|name| window.proc_address(name))
++        };
++        let painter = egui_glow::Painter::new(Arc::new(gl), "", None, true)
++            .map_err(|e| format!("egui_glow: {e}"))?;
++        let context = egui::Context::default();
++        // A TV é lida de longe: tudo 1,5 vez maior (a tela de 1920x1080 vira 1280x720 pontos).
++        context.set_pixels_per_point(1.5);
++        say!("Home: egui pronto");
++        Ok(HomeUi {
++            context,
++            painter,
++            started: Instant::now(),
++        })
++    }
++
++    /// Mostra a Home até o usuário escolher um jogo (devolve o índice) ou sair (devolve `None`).
++    fn run(
++        &mut self,
++        window: &SdlWindow,
++        apps: &[(i32, String)],
++        host: &str,
++    ) -> Result<Option<usize>, String> {
++        const COLUMNS: usize = 4;
++        let mut selected = 0usize;
++        loop {
++            if STOP.load(Relaxed) {
++                return Ok(None);
++            }
++            let raw = egui::RawInput {
++                screen_rect: Some(egui::Rect::from_min_size(
++                    egui::Pos2::ZERO,
++                    egui::vec2(1280.0, 720.0),
++                )),
++                time: Some(self.started.elapsed().as_secs_f64()),
++                ..Default::default()
++            };
++            let output = self.context.run(raw, |context| {
++                egui::CentralPanel::default().show(context, |ui| {
++                    ui.add_space(24.0);
++                    ui.label(egui::RichText::new("Nightjar").size(44.0).strong());
++                    ui.label(egui::RichText::new(format!("Host: {host}")).size(18.0).weak());
++                    ui.add_space(20.0);
++                    for (row, chunk) in apps.chunks(COLUMNS).enumerate() {
++                        ui.horizontal(|ui| {
++                            for (column, (_, name)) in chunk.iter().enumerate() {
++                                let index = row * COLUMNS + column;
++                                let (rect, _) = ui.allocate_exact_size(
++                                    egui::vec2(290.0, 120.0),
++                                    egui::Sense::hover(),
++                                );
++                                let painter = ui.painter();
++                                let fill = if index == selected {
++                                    painter.rect_filled(rect.expand(5.0), 16.0, egui::Color32::WHITE);
++                                    egui::Color32::from_rgb(52, 92, 190)
++                                } else {
++                                    egui::Color32::from_rgb(34, 38, 52)
++                                };
++                                painter.rect_filled(rect, 12.0, fill);
++                                let title: String = name.chars().take(30).collect();
++                                painter.text(
++                                    rect.center(),
++                                    egui::Align2::CENTER_CENTER,
++                                    title,
++                                    egui::FontId::proportional(22.0),
++                                    egui::Color32::WHITE,
++                                );
++                            }
++                        });
++                    }
++                    ui.add_space(16.0);
++                    ui.label(
++                        egui::RichText::new("OK: abrir      Voltar: sair")
++                            .size(18.0)
++                            .weak(),
++                    );
++                });
++            });
++            let primitives = self
++                .context
++                .tessellate(output.shapes, output.pixels_per_point);
++            self.painter.clear([1920, 1080], [0.05, 0.06, 0.09, 1.0]);
++            self.painter.paint_and_update_textures(
++                [1920, 1080],
++                output.pixels_per_point,
++                &primitives,
++                &output.textures_delta,
++            );
++            window.swap_only();
++
++            for input in window.poll_events() {
++                let Input::Key { sym, repeat } = input else {
++                    return Ok(None);
++                };
++                let count = apps.len();
++                match sym {
++                    KEY_UP if selected >= COLUMNS => selected -= COLUMNS,
++                    KEY_DOWN if selected + COLUMNS < count => selected += COLUMNS,
++                    KEY_DOWN if count > 0 && selected / COLUMNS < (count - 1) / COLUMNS => {
++                        selected = count - 1
++                    }
++                    KEY_LEFT => selected = selected.saturating_sub(1),
++                    KEY_RIGHT if selected + 1 < count => selected += 1,
++                    KEY_RETURN | KEY_KP_ENTER | KEY_SPACE if !repeat && count > 0 => {
++                        return Ok(Some(selected));
++                    }
++                    other if is_back(other) && !repeat => return Ok(None),
++                    _ => {}
++                }
++            }
++            std::thread::sleep(Duration::from_millis(30));
++        }
++    }
++}
++
++impl Drop for HomeUi {
++    fn drop(&mut self) {
++        self.painter.destroy();
++    }
 +}
 +
 +/// Tempo de CPU deste processo (usuário + sistema), em ticks de 1/100 s.
@@ -1320,6 +1539,10 @@ index 0000000..e7fc933
 +}
 +
 +static STOP: AtomicBool = AtomicBool::new(false);
++/// O usuário apertou Voltar durante o stream.
++static BACK: AtomicBool = AtomicBool::new(false);
++/// O host encerrou a conexão (o jogo fechou, por exemplo).
++static ENDED: AtomicBool = AtomicBool::new(false);
 +
 +extern "C" fn on_signal(_: c_int) {
 +    STOP.store(true, Relaxed);
@@ -1406,155 +1629,194 @@ index 0000000..e7fc933
 +    let capabilities =
 +        HostCapabilities::from_server_info_xml(&info.raw).map_err(|e| e.to_string())?;
 +    let apps = client.app_list(&capabilities).map_err(|e| e.to_string())?;
-+    let app = match o.app {
-+        Some(id) => apps.iter().find(|a| a.id == id).ok_or(format!("não há app com id {id}"))?,
-+        None => apps.first().ok_or("o host não lista nenhum app")?,
-+    };
-+    say!("app: [{}] {}", app.id, app.name);
++    let entries: Vec<(i32, String)> = apps.iter().map(|a| (a.id, a.name.to_string())).collect();
 +
-+    let ri_key = random_ri_key();
-+    let ri_key_id =
-+        i32::from_be_bytes(random_ri_key()[..4].try_into().expect("4 bytes")) & 0x7fff_ffff;
++    // Um stream, do pedido ao host até o fim da sessão. Devolve quando o jogo termina, o usuário
++    // aperta Voltar ou a conexão cai.
++    let play = |app_id: i32, app_name: &str| -> Result<(), String> {
++        say!("app: [{app_id}] {app_name}");
++        BACK.store(false, Relaxed);
++        ENDED.store(false, Relaxed);
++        let ri_key = random_ri_key();
++        let ri_key_id =
++            i32::from_be_bytes(random_ri_key()[..4].try_into().expect("4 bytes")) & 0x7fff_ffff;
 +
-+    let mut stream = StreamConfig {
-+        width: o.width,
-+        height: o.height,
-+        fps: o.fps,
-+        bitrate_kbps: o.kbps,
-+        location: StreamLocation::Local,
-+        audio: AudioConfiguration::STEREO,
-+        supported_video_formats: if o.hevc { VIDEO_FORMAT_H265 } else { VIDEO_FORMAT_H264 },
-+        color_space: COLORSPACE_REC_709,
-+        color_range: COLOR_RANGE_LIMITED,
-+        encryption_flags: ENCFLG_AUDIO,
-+        ..Default::default()
-+    };
-+    stream.remote_input_aes_key = ri_key;
-+    stream.remote_input_aes_iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
++        let mut stream = StreamConfig {
++            width: o.width,
++            height: o.height,
++            fps: o.fps,
++            bitrate_kbps: o.kbps,
++            location: StreamLocation::Local,
++            audio: AudioConfiguration::STEREO,
++            supported_video_formats: if o.hevc { VIDEO_FORMAT_H265 } else { VIDEO_FORMAT_H264 },
++            color_space: COLORSPACE_REC_709,
++            color_range: COLOR_RANGE_LIMITED,
++            encryption_flags: ENCFLG_AUDIO,
++            ..Default::default()
++        };
++        stream.remote_input_aes_key = ri_key;
++        stream.remote_input_aes_iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
 +
-+    let request = LaunchRequest {
-+        app_id: app.id,
-+        width: o.width as u32,
-+        height: o.height as u32,
-+        fps: o.fps as u32,
-+        audio: AudioConfiguration::STEREO,
-+        ri_key,
-+        ri_key_id,
-+        ..Default::default()
-+    };
-+    let launched = match client.launch(&request, &info) {
-+        Ok(Some(launched)) => launched,
-+        Ok(None) => return Err("o host recusou iniciar o app".into()),
-+        // Erro 410: o host já tem outro app rodando e pede confirmação para fechá-lo.
-+        Err(e) if o.replace && e.to_string().contains("410") => {
-+            say!("o host já tem um app rodando; fechando e pedindo o jogo de novo");
-+            let _ = client.cancel();
-+            std::thread::sleep(Duration::from_secs(2));
-+            client
-+                .launch(&request, &info)
-+                .map_err(|e| e.to_string())?
-+                .ok_or("o host recusou iniciar o app")?
-+        }
-+        Err(e) => return Err(e.to_string()),
-+    };
-+
-+    let host = HostInfo {
-+        address: address.clone(),
-+        app_version: info.app_version.clone().unwrap_or_default(),
-+        rtsp_session_url: launched.rtsp_session_url,
-+        server_codec_mode_support: info.trusted_codec_mode_support(),
-+    };
-+    let config = SessionConfig {
-+        stream,
-+        location: Location::Local,
-+        ..Default::default()
-+    };
-+
-+    let counters = Arc::new(Counters::default());
-+    let interrupt = Interrupt::default();
-+    say!(
-+        "iniciando o stream: {}x{} a {} fps, {} kbps, {}",
-+        o.width,
-+        o.height,
-+        o.fps,
-+        o.kbps,
-+        if o.hevc { "HEVC (experimento)" } else { "H.264" }
-+    );
-+    let decoder = NdlVideo {
-+        app_id: o.ndl_app_id.clone(),
-+        area: o.area.unwrap_or((0, 0, 1920, 1080)),
-+        hevc: o.hevc,
-+        app_state: o.app_state,
-+        counters: counters.clone(),
-+        ndl: None,
-+        errors_logged: 0,
-+    };
-+    let audio: Box<dyn AudioRenderer> = if o.audio {
-+        Box::new(SdlAudio::new(counters.clone()))
-+    } else {
-+        Box::new(CountingAudio(counters.clone()))
-+    };
-+    let session = Session::start(
-+        &host,
-+        config,
-+        Box::new(decoder),
-+        audio,
-+        Arc::new(Log),
-+        &interrupt,
-+    )
-+    .map_err(|e| format!("falha ao iniciar o stream: {e}"))?;
-+    say!("stream no ar por {} s (Ctrl+C encerra antes)\n", o.seconds);
-+
-+    let started = Instant::now();
-+    let (mut last_frames, mut last_bytes, mut last_cpu) = (0u64, 0u64, cpu_ticks());
-+    'tempo: for second in 1..=o.seconds {
-+        for _ in 0..10 {
-+            if STOP.load(Relaxed) {
-+                say!("interrompido; encerrando...");
-+                break 'tempo;
++        let request = LaunchRequest {
++            app_id,
++            width: o.width as u32,
++            height: o.height as u32,
++            fps: o.fps as u32,
++            audio: AudioConfiguration::STEREO,
++            ri_key,
++            ri_key_id,
++            ..Default::default()
++        };
++        let launched = match client.launch(&request, &info) {
++            Ok(Some(launched)) => launched,
++            Ok(None) => return Err("o host recusou iniciar o app".into()),
++            // Erro 410: o host já tem outro app rodando e pede confirmação para fechá-lo.
++            Err(e) if o.replace && e.to_string().contains("410") => {
++                say!("o host já tem um app rodando; fechando e pedindo o jogo de novo");
++                let _ = client.cancel();
++                std::thread::sleep(Duration::from_secs(2));
++                client
++                    .launch(&request, &info)
++                    .map_err(|e| e.to_string())?
++                    .ok_or("o host recusou iniciar o app")?
 +            }
-+            std::thread::sleep(Duration::from_millis(100));
-+            if let Some(window) = &window {
-+                window.draw();
-+            }
-+        }
-+        let frames = counters.frames.load(Relaxed);
-+        let bytes = counters.video_bytes.load(Relaxed);
-+        let cpu = cpu_ticks();
++            Err(e) => return Err(e.to_string()),
++        };
++
++        let host = HostInfo {
++            address: address.clone(),
++            app_version: info.app_version.clone().unwrap_or_default(),
++            rtsp_session_url: launched.rtsp_session_url,
++            server_codec_mode_support: info.trusted_codec_mode_support(),
++        };
++        let config = SessionConfig {
++            stream,
++            location: Location::Local,
++            ..Default::default()
++        };
++
++        let counters = Arc::new(Counters::default());
++        let interrupt = Interrupt::default();
 +        say!(
-+            "{second:>3}s  {:>3} fps  {:>5.1} Mbps  erros NDL {}  áudio {} (perdidos {}, erros {})  CPU {}%",
-+            frames - last_frames,
-+            (bytes - last_bytes) as f64 * 8.0 / 1_000_000.0,
-+            counters.play_errors.load(Relaxed),
-+            counters.audio_packets.load(Relaxed),
-+            counters.audio_lost.load(Relaxed),
-+            counters.audio_errors.load(Relaxed),
-+            cpu - last_cpu,
++            "iniciando o stream: {}x{} a {} fps, {} kbps, {}",
++            o.width,
++            o.height,
++            o.fps,
++            o.kbps,
++            if o.hevc { "HEVC (experimento)" } else { "H.264" }
 +        );
-+        (last_frames, last_bytes, last_cpu) = (frames, bytes, cpu);
-+    }
++        let decoder = NdlVideo {
++            app_id: o.ndl_app_id.clone(),
++            area: o.area.unwrap_or((0, 0, 1920, 1080)),
++            hevc: o.hevc,
++            app_state: o.app_state,
++            counters: counters.clone(),
++            ndl: None,
++            errors_logged: 0,
++        };
++        let audio: Box<dyn AudioRenderer> = if o.audio {
++            Box::new(SdlAudio::new(counters.clone()))
++        } else {
++            Box::new(CountingAudio(counters.clone()))
++        };
++        let session = Session::start(
++            &host,
++            config,
++            Box::new(decoder),
++            audio,
++            Arc::new(Log),
++            &interrupt,
++        )
++        .map_err(|e| format!("falha ao iniciar o stream: {e}"))?;
++        say!("stream no ar (Voltar ou Ctrl+C encerram)\n");
 +
-+    let elapsed = started.elapsed().as_secs_f64();
-+    let stats = session.stats();
-+    say!("\nresumo em {elapsed:.1} s:");
-+    say!(
-+        "  quadros enviados ao NDL: {} ({:.1} fps), erros do NDL: {}",
-+        counters.frames.load(Relaxed),
-+        counters.frames.load(Relaxed) as f64 / elapsed,
-+        counters.play_errors.load(Relaxed)
-+    );
-+    say!(
-+        "  pedidos de IDR: {}, RTT: {:?}",
-+        stats.frames_need_idr, stats.rtt
-+    );
-+    say!("  {:?}", stats.video);
++        let started = Instant::now();
++        let (mut last_frames, mut last_bytes, mut last_cpu) = (0u64, 0u64, cpu_ticks());
++        let limit = if o.home { u64::MAX } else { o.seconds };
++        'tempo: for second in 1..=limit {
++            for _ in 0..10 {
++                if STOP.load(Relaxed) || ENDED.load(Relaxed) || BACK.load(Relaxed) {
++                    say!("encerrando o stream...");
++                    break 'tempo;
++                }
++                std::thread::sleep(Duration::from_millis(100));
++                if let Some(window) = &window {
++                    for input in window.draw() {
++                        match input {
++                            Input::Quit => STOP.store(true, Relaxed),
++                            Input::Key { sym, repeat: false } if is_back(sym) => {
++                                BACK.store(true, Relaxed)
++                            }
++                            Input::Key { .. } => {}
++                        }
++                    }
++                }
++            }
++            let frames = counters.frames.load(Relaxed);
++            let bytes = counters.video_bytes.load(Relaxed);
++            let cpu = cpu_ticks();
++            say!(
++                "{second:>3}s  {:>3} fps  {:>5.1} Mbps  erros NDL {}  áudio {} (perdidos {}, erros {})  CPU {}%",
++                frames - last_frames,
++                (bytes - last_bytes) as f64 * 8.0 / 1_000_000.0,
++                counters.play_errors.load(Relaxed),
++                counters.audio_packets.load(Relaxed),
++                counters.audio_lost.load(Relaxed),
++                counters.audio_errors.load(Relaxed),
++                cpu - last_cpu,
++            );
++            (last_frames, last_bytes, last_cpu) = (frames, bytes, cpu);
++        }
 +
-+    session.stop();
-+    if o.quit {
-+        let _ = client.cancel();
-+        say!("app fechado no host.");
++        let elapsed = started.elapsed().as_secs_f64();
++        let stats = session.stats();
++        say!("\nresumo em {elapsed:.1} s:");
++        say!(
++            "  quadros enviados ao NDL: {} ({:.1} fps), erros do NDL: {}",
++            counters.frames.load(Relaxed),
++            counters.frames.load(Relaxed) as f64 / elapsed,
++            counters.play_errors.load(Relaxed)
++        );
++        say!(
++            "  pedidos de IDR: {}, RTT: {:?}",
++            stats.frames_need_idr, stats.rtt
++        );
++        say!("  {:?}", stats.video);
++
++        session.stop();
++        if o.quit {
++            let _ = client.cancel();
++            say!("app fechado no host.");
++        } else {
++            say!("o app continua aberto no host (use --quit para fechá-lo).");
++        }
++        Ok(())
++    };
++
++    if o.home {
++        let window_ref = window.as_ref().ok_or("--home precisa de janela")?;
++        let mut home = HomeUi::new(window_ref)?;
++        loop {
++            let Some(index) = home.run(window_ref, &entries, &info.hostname)? else {
++                break;
++            };
++            let (app_id, app_name) = &entries[index];
++            if let Err(e) = play(*app_id, app_name) {
++                say!("erro no stream: {e}");
++            }
++            if STOP.load(Relaxed) {
++                break;
++            }
++        }
 +    } else {
-+        say!("o app continua aberto no host (use --quit para fechá-lo).");
++        let (app_id, app_name) = match o.app {
++            Some(id) => entries
++                .iter()
++                .find(|(entry_id, _)| *entry_id == id)
++                .ok_or(format!("não há app com id {id}"))?,
++            None => entries.first().ok_or("o host não lista nenhum app")?,
++        };
++        play(*app_id, app_name)?;
 +    }
 +    Ok(())
 +}

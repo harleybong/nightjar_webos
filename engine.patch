@@ -463,10 +463,10 @@ index 0000000..7d5745f
 +}
 diff --git a/protocol/webos-probe/src/bin/webos-view.rs b/protocol/webos-probe/src/bin/webos-view.rs
 new file mode 100644
-index 0000000..d8bebac
+index 0000000..746f7ec
 --- /dev/null
 +++ b/protocol/webos-probe/src/bin/webos-view.rs
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,1075 @@
 +//! webos-view: como o webos-stream, mas manda o vídeo ao decodificador de hardware da LG (NDL
 +//! DirectMedia) para a imagem aparecer na TV. O áudio ainda é só contado, sem tocar.
 +//!
@@ -484,6 +484,7 @@ index 0000000..d8bebac
 +//!                   iniciado pelo gerenciador de aplicativos
 +//!   --no-window     não cria janela, mesmo em modo app
 +//!   --sdl-flags N   flags do SDL_CreateWindow (padrão: 7 = tela cheia, OpenGL, visível)
++//!   --no-audio      não toca o áudio (só conta os pacotes), se o som der problema
 +//!   --hevc          experimento: pede HEVC e abre o NDL com o tipo 2 (a API do webOS 4 só
 +//!                   documenta H.264, o padrão aqui)
 +//!   --quit          fecha o app no host ao terminar
@@ -736,6 +737,270 @@ index 0000000..d8bebac
 +    }
 +}
 +
++// ---- áudio: libopus (carregada em tempo de execução) + saída de áudio do SDL2 da TV ----------
++
++/// A libopus procurada ao lado do app (lib/libopus.so.0) e, só para testes, na pasta do
++/// moonlight-tv, que já leva uma cópia compilada para esta TV.
++#[derive(Clone, Copy)]
++struct OpusLib {
++    create: unsafe extern "C" fn(i32, c_int, *mut c_int) -> *mut c_void,
++    decode: unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, c_int, c_int) -> c_int,
++    destroy: unsafe extern "C" fn(*mut c_void),
++}
++
++impl OpusLib {
++    fn load() -> Result<(OpusLib, String), String> {
++        let mut candidates: Vec<String> = Vec::new();
++        if let Ok(exe) = std::env::current_exe() {
++            if let Some(dir) = exe.parent() {
++                candidates.push(format!("{}/lib/libopus.so.0", dir.display()));
++            }
++        }
++        candidates.push(
++            "/media/developer/apps/usr/palm/applications/com.limelight.webos/lib/libopus.so.0"
++                .to_owned(),
++        );
++        candidates.push("libopus.so.0".to_owned());
++        let mut last = String::from("nenhuma candidata");
++        for path in candidates {
++            let handle = match open_library(&path) {
++                Ok(handle) => handle,
++                Err(e) => {
++                    last = e;
++                    continue;
++                }
++            };
++            let lib = (|| -> Result<OpusLib, String> {
++                Ok(OpusLib {
++                    create: symbol(handle, "opus_decoder_create")?,
++                    decode: symbol(handle, "opus_decode")?,
++                    destroy: symbol(handle, "opus_decoder_destroy")?,
++                })
++            })();
++            match lib {
++                Ok(lib) => return Ok((lib, path)),
++                Err(e) => last = format!("{path}: {e}"),
++            }
++        }
++        Err(last)
++    }
++}
++
++/// `SDL_AudioSpec` do SDL 2.0.4.
++#[repr(C)]
++struct AudioSpec {
++    freq: c_int,
++    format: u16,
++    channels: u8,
++    silence: u8,
++    samples: u16,
++    padding: u16,
++    size: u32,
++    callback: Option<unsafe extern "C" fn(*mut c_void, *mut u8, c_int)>,
++    userdata: *mut c_void,
++}
++
++#[derive(Clone, Copy)]
++struct SdlAudioOut {
++    device: u32,
++    pause: unsafe extern "C" fn(u32, c_int),
++    queue: unsafe extern "C" fn(u32, *const c_void, u32) -> c_int,
++    queued_size: unsafe extern "C" fn(u32) -> u32,
++    clear: unsafe extern "C" fn(u32),
++    close: unsafe extern "C" fn(u32),
++}
++
++impl SdlAudioOut {
++    /// Abre uma saída estéreo de 16 bits, que começa pausada.
++    fn open(rate: c_int, frames: u16) -> Result<SdlAudioOut, String> {
++        let lib = open_library("libSDL2-2.0.so.0")?;
++        let init_subsystem: unsafe extern "C" fn(u32) -> c_int = symbol(lib, "SDL_InitSubSystem")?;
++        let open_device: unsafe extern "C" fn(
++            *const c_char,
++            c_int,
++            *const AudioSpec,
++            *mut AudioSpec,
++            c_int,
++        ) -> u32 = symbol(lib, "SDL_OpenAudioDevice")?;
++        let get_error: unsafe extern "C" fn() -> *const c_char = symbol(lib, "SDL_GetError")?;
++        let error = move || -> String {
++            let pointer = unsafe { get_error() };
++            if pointer.is_null() {
++                "?".to_owned()
++            } else {
++                unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned()
++            }
++        };
++        // SDL_INIT_AUDIO
++        if unsafe { init_subsystem(0x10) } != 0 {
++            return Err(format!("SDL_InitSubSystem(áudio): {}", error()));
++        }
++        let desired = AudioSpec {
++            freq: rate,
++            format: 0x8010, // AUDIO_S16LSB
++            channels: 2,
++            silence: 0,
++            samples: frames,
++            padding: 0,
++            size: 0,
++            callback: None,
++            userdata: std::ptr::null_mut(),
++        };
++        let mut obtained: AudioSpec = unsafe { std::mem::zeroed() };
++        let device = unsafe { open_device(std::ptr::null(), 0, &desired, &mut obtained, 0) };
++        if device == 0 {
++            return Err(format!("SDL_OpenAudioDevice: {}", error()));
++        }
++        say!(
++            "[audio] SDL abriu a saída: {} Hz, {} canais, formato 0x{:04x}, buffer de {} amostras",
++            obtained.freq,
++            obtained.channels,
++            obtained.format,
++            obtained.samples
++        );
++        Ok(SdlAudioOut {
++            device,
++            pause: symbol(lib, "SDL_PauseAudioDevice")?,
++            queue: symbol(lib, "SDL_QueueAudio")?,
++            queued_size: symbol(lib, "SDL_GetQueuedAudioSize")?,
++            clear: symbol(lib, "SDL_ClearQueuedAudio")?,
++            close: symbol(lib, "SDL_CloseAudioDevice")?,
++        })
++    }
++}
++
++/// Decodifica o Opus do host e toca pelo SDL. Se algo falhar, o áudio fica mudo e o vídeo segue.
++struct SdlAudio {
++    counters: Arc<Counters>,
++    opus: Option<OpusLib>,
++    decoder: *mut c_void,
++    out: Option<SdlAudioOut>,
++    frame_samples: usize,
++    pcm: Vec<i16>,
++    packets: u32,
++    started: bool,
++}
++
++// O decodificador do Opus e a saída do SDL só são usados pela thread de áudio da sessão.
++unsafe impl Send for SdlAudio {}
++
++impl SdlAudio {
++    fn new(counters: Arc<Counters>) -> SdlAudio {
++        SdlAudio {
++            counters,
++            opus: None,
++            decoder: std::ptr::null_mut(),
++            out: None,
++            frame_samples: 0,
++            pcm: Vec::new(),
++            packets: 0,
++            started: false,
++        }
++    }
++
++    fn release(&mut self) {
++        if let Some(out) = self.out.take() {
++            unsafe { (out.close)(out.device) };
++        }
++        if let (Some(opus), false) = (self.opus, self.decoder.is_null()) {
++            unsafe { (opus.destroy)(self.decoder) };
++            self.decoder = std::ptr::null_mut();
++        }
++    }
++}
++
++impl Drop for SdlAudio {
++    fn drop(&mut self) {
++        self.release();
++    }
++}
++
++impl AudioRenderer for SdlAudio {
++    fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
++        say!(
++            "áudio negociado: {} canais, pacotes de {} ms, {} amostras por pacote, {} Hz",
++            setup.configuration.channel_count,
++            setup.packet_duration_ms,
++            setup.samples_per_frame,
++            setup.opus.sample_rate
++        );
++        if setup.opus.channel_count != 2 {
++            say!("[audio] só estéreo por enquanto; áudio mudo");
++            return Ok(());
++        }
++        self.frame_samples = setup.samples_per_frame as usize;
++        self.pcm = vec![0i16; self.frame_samples * 2];
++        let (opus, path) = match OpusLib::load() {
++            Ok(found) => found,
++            Err(e) => {
++                say!("[audio] sem libopus ({e}); áudio mudo");
++                return Ok(());
++            }
++        };
++        say!("[audio] libopus: {path}");
++        let mut error: c_int = 0;
++        let decoder = unsafe { (opus.create)(setup.opus.sample_rate as i32, 2, &mut error) };
++        if decoder.is_null() || error != 0 {
++            say!("[audio] opus_decoder_create falhou ({error}); áudio mudo");
++            return Ok(());
++        }
++        self.opus = Some(opus);
++        self.decoder = decoder;
++        match SdlAudioOut::open(setup.opus.sample_rate as c_int, 512) {
++            Ok(out) => self.out = Some(out),
++            Err(e) => say!("[audio] sem saída de áudio ({e}); áudio mudo"),
++        }
++        Ok(())
++    }
++
++    fn play(&mut self, packet: Option<&[u8]>) {
++        match packet {
++            Some(_) => self.counters.audio_packets.fetch_add(1, Relaxed),
++            None => self.counters.audio_lost.fetch_add(1, Relaxed),
++        };
++        let (Some(opus), Some(out)) = (self.opus, self.out) else {
++            return;
++        };
++        let (data, length) = match packet {
++            Some(bytes) => (bytes.as_ptr(), bytes.len() as i32),
++            // Pacote perdido: o Opus esconde a falta (PLC) quando recebe dados nulos.
++            None => (std::ptr::null(), 0),
++        };
++        let samples = unsafe {
++            (opus.decode)(
++                self.decoder,
++                data,
++                length,
++                self.pcm.as_mut_ptr(),
++                self.frame_samples as c_int,
++                0,
++            )
++        };
++        if samples <= 0 {
++            self.counters.audio_errors.fetch_add(1, Relaxed);
++            return;
++        }
++        // Mais de ~60 ms na fila é atraso demais: descarta o que está esperando e recomeça.
++        if unsafe { (out.queued_size)(out.device) } as usize > 48 * 60 * 4 {
++            unsafe { (out.clear)(out.device) };
++            self.counters.audio_errors.fetch_add(1, Relaxed);
++        }
++        let bytes = samples as u32 * 2 * 2;
++        unsafe { (out.queue)(out.device, self.pcm.as_ptr().cast::<c_void>(), bytes) };
++        self.packets += 1;
++        // Começa a tocar depois de 8 pacotes (40 ms) enfileirados, para não falhar logo no início.
++        if !self.started && self.packets >= 8 {
++            unsafe { (out.pause)(out.device, 0) };
++            self.started = true;
++            say!("[audio] saída de áudio iniciada");
++        }
++    }
++
++    fn cleanup(&mut self) {
++        self.release();
++    }
++}
++
 +extern "C" fn resource_released(kind: *const c_char) {
 +    let text = if kind.is_null() {
 +        String::from("?")
@@ -754,6 +1019,7 @@ index 0000000..d8bebac
 +    video_bytes: AtomicU64,
 +    audio_packets: AtomicU64,
 +    audio_lost: AtomicU64,
++    audio_errors: AtomicU64,
 +}
 +
 +struct NdlVideo {
@@ -919,6 +1185,7 @@ index 0000000..d8bebac
 +    ndl_app_id: String,
 +    area: Option<(i32, i32, i32, i32)>,
 +    hevc: bool,
++    audio: bool,
 +    app_state: c_int,
 +    window: Option<bool>,
 +    sdl_flags: u32,
@@ -942,6 +1209,7 @@ index 0000000..d8bebac
 +        ndl_app_id: "com.nightjar.webos".into(),
 +        area: None,
 +        hevc: false,
++        audio: true,
 +        app_state: 0,
 +        window: None,
 +        sdl_flags: 7,
@@ -977,6 +1245,7 @@ index 0000000..d8bebac
 +                o.area = Some((parts[0], parts[1], parts[2], parts[3]));
 +            }
 +            "--hevc" => o.hevc = true,
++            "--no-audio" => o.audio = false,
 +            "--window" => o.window = Some(true),
 +            "--no-window" => o.window = Some(false),
 +            "--sdl-flags" => {
@@ -1204,11 +1473,16 @@ index 0000000..d8bebac
 +        ndl: None,
 +        errors_logged: 0,
 +    };
++    let audio: Box<dyn AudioRenderer> = if o.audio {
++        Box::new(SdlAudio::new(counters.clone()))
++    } else {
++        Box::new(CountingAudio(counters.clone()))
++    };
 +    let session = Session::start(
 +        &host,
 +        config,
 +        Box::new(decoder),
-+        Box::new(CountingAudio(counters.clone())),
++        audio,
 +        Arc::new(Log),
 +        &interrupt,
 +    )
@@ -1218,12 +1492,12 @@ index 0000000..d8bebac
 +    let started = Instant::now();
 +    let (mut last_frames, mut last_bytes, mut last_cpu) = (0u64, 0u64, cpu_ticks());
 +    'tempo: for second in 1..=o.seconds {
-+        for _ in 0..30 {
++        for _ in 0..10 {
 +            if STOP.load(Relaxed) {
 +                say!("interrompido; encerrando...");
 +                break 'tempo;
 +            }
-+            std::thread::sleep(Duration::from_millis(33));
++            std::thread::sleep(Duration::from_millis(100));
 +            if let Some(window) = &window {
 +                window.draw();
 +            }
@@ -1232,12 +1506,13 @@ index 0000000..d8bebac
 +        let bytes = counters.video_bytes.load(Relaxed);
 +        let cpu = cpu_ticks();
 +        say!(
-+            "{second:>3}s  {:>3} fps  {:>5.1} Mbps  erros NDL {}  áudio {} (perdidos {})  CPU {}%",
++            "{second:>3}s  {:>3} fps  {:>5.1} Mbps  erros NDL {}  áudio {} (perdidos {}, erros {})  CPU {}%",
 +            frames - last_frames,
 +            (bytes - last_bytes) as f64 * 8.0 / 1_000_000.0,
 +            counters.play_errors.load(Relaxed),
 +            counters.audio_packets.load(Relaxed),
 +            counters.audio_lost.load(Relaxed),
++            counters.audio_errors.load(Relaxed),
 +            cpu - last_cpu,
 +        );
 +        (last_frames, last_bytes, last_cpu) = (frames, bytes, cpu);

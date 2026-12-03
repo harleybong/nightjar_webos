@@ -52,8 +52,33 @@ jobs:
             readelf -V "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -3
           done
 
+      # libopus própria para a TV (ARM 32 bits, glibc 2.24, aritmética de ponto fixo, que é mais
+      # leve sem unidade de ponto flutuante). Se falhar, o app ainda usa a cópia do moonlight-tv.
+      - name: Compilar a libopus para a TV
+        continue-on-error: true
+        run: |
+          curl -fsSL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz -o opus.tar.gz
+          tar xf opus.tar.gz
+          cat > zigcc.sh <<'EOF'
+          #!/bin/sh
+          exec python3 -m ziglang cc -target arm-linux-gnueabi.2.24 "$@"
+          EOF
+          chmod +x zigcc.sh
+          cmake -S opus-1.5.2 -B opus-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm \
+            -DCMAKE_C_COMPILER="$PWD/zigcc.sh" \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DBUILD_SHARED_LIBS=ON -DOPUS_FIXED_POINT=ON -DOPUS_DISABLE_INTRINSICS=ON \
+            -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
+          cmake --build opus-build -j4
+          mkdir -p dist-lib
+          cp -L opus-build/libopus.so.0 dist-lib/libopus.so.0
+          file dist-lib/libopus.so.0
+          readelf -V dist-lib/libopus.so.0 | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -3
+
       # Pacote .ipk de teste: dá ao webos-view uma identidade de app instalado (com.nightjar.webos),
-      # que o servidor de mídia da TV parece exigir para abrir o decodificador.
+      # que o servidor de mídia da TV parece exigir para abrir o decodificador. O appinfo.json segue o
+      # do moonlight-tv instalado na TV (type native, sem requiredPermissions).
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -63,6 +88,13 @@ jobs:
           mkdir -p ipk-app ipk-out
           cp dist/webos-view ipk-app/webos-view
           chmod +x ipk-app/webos-view
+          if [ -f dist-lib/libopus.so.0 ]; then
+            mkdir -p ipk-app/lib
+            cp dist-lib/libopus.so.0 ipk-app/lib/libopus.so.0
+            echo "libopus própria incluída no pacote"
+          else
+            echo "sem libopus própria; o app usa a do moonlight-tv"
+          fi
           cat > ipk-app/appinfo.json <<'EOF'
           {
             "id": "com.nightjar.webos",
@@ -73,7 +105,7 @@ jobs:
             "title": "Nightjar",
             "icon": "icon.png",
             "largeIcon": "largeIcon.png",
-            "requiredPermissions": ["time.query", "activity.operation"]
+            "iconColor": "#ffffff"
           }
           EOF
           python3 - <<'EOF'

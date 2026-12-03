@@ -463,10 +463,10 @@ index 0000000..7d5745f
 +}
 diff --git a/protocol/webos-probe/src/bin/webos-view.rs b/protocol/webos-probe/src/bin/webos-view.rs
 new file mode 100644
-index 0000000..746f7ec
+index 0000000..e7fc933
 --- /dev/null
 +++ b/protocol/webos-probe/src/bin/webos-view.rs
-@@ -0,0 +1,1075 @@
+@@ -0,0 +1,1091 @@
 +//! webos-view: como o webos-stream, mas manda o vídeo ao decodificador de hardware da LG (NDL
 +//! DirectMedia) para a imagem aparecer na TV. O áudio ainda é só contado, sem tocar.
 +//!
@@ -487,6 +487,7 @@ index 0000000..746f7ec
 +//!   --no-audio      não toca o áudio (só conta os pacotes), se o som der problema
 +//!   --hevc          experimento: pede HEVC e abre o NDL com o tipo 2 (a API do webOS 4 só
 +//!                   documenta H.264, o padrão aqui)
++//!   --replace       se o host já tem outro app rodando, fecha esse app e inicia o pedido
 +//!   --quit          fecha o app no host ao terminar
 +//!   --dir PASTA     pasta de dados do webos-probe (padrão: nightjar-probe-data)
 +//!
@@ -980,8 +981,8 @@ index 0000000..746f7ec
 +            self.counters.audio_errors.fetch_add(1, Relaxed);
 +            return;
 +        }
-+        // Mais de ~60 ms na fila é atraso demais: descarta o que está esperando e recomeça.
-+        if unsafe { (out.queued_size)(out.device) } as usize > 48 * 60 * 4 {
++        // Mais de ~80 ms na fila é atraso demais: descarta o que está esperando e recomeça.
++        if unsafe { (out.queued_size)(out.device) } as usize > 48 * 80 * 4 {
 +            unsafe { (out.clear)(out.device) };
 +            self.counters.audio_errors.fetch_add(1, Relaxed);
 +        }
@@ -1165,7 +1166,8 @@ index 0000000..746f7ec
 +        say!("FALHOU na etapa {} (código {error})", stage.name());
 +    }
 +    fn connection_terminated(&self, error: i32) {
-+        say!("conexão encerrada (código {error})");
++        say!("conexão encerrada pelo host (código {error})");
++        STOP.store(true, Relaxed);
 +    }
 +    fn log(&self, message: &str) {
 +        say!("[motor] {message}");
@@ -1186,6 +1188,7 @@ index 0000000..746f7ec
 +    area: Option<(i32, i32, i32, i32)>,
 +    hevc: bool,
 +    audio: bool,
++    replace: bool,
 +    app_state: c_int,
 +    window: Option<bool>,
 +    sdl_flags: u32,
@@ -1210,6 +1213,7 @@ index 0000000..746f7ec
 +        area: None,
 +        hevc: false,
 +        audio: true,
++        replace: false,
 +        app_state: 0,
 +        window: None,
 +        sdl_flags: 7,
@@ -1246,6 +1250,7 @@ index 0000000..746f7ec
 +            }
 +            "--hevc" => o.hevc = true,
 +            "--no-audio" => o.audio = false,
++            "--replace" => o.replace = true,
 +            "--window" => o.window = Some(true),
 +            "--no-window" => o.window = Some(false),
 +            "--sdl-flags" => {
@@ -1437,10 +1442,21 @@ index 0000000..746f7ec
 +        ri_key_id,
 +        ..Default::default()
 +    };
-+    let launched = client
-+        .launch(&request, &info)
-+        .map_err(|e| e.to_string())?
-+        .ok_or("o host recusou iniciar o app")?;
++    let launched = match client.launch(&request, &info) {
++        Ok(Some(launched)) => launched,
++        Ok(None) => return Err("o host recusou iniciar o app".into()),
++        // Erro 410: o host já tem outro app rodando e pede confirmação para fechá-lo.
++        Err(e) if o.replace && e.to_string().contains("410") => {
++            say!("o host já tem um app rodando; fechando e pedindo o jogo de novo");
++            let _ = client.cancel();
++            std::thread::sleep(Duration::from_secs(2));
++            client
++                .launch(&request, &info)
++                .map_err(|e| e.to_string())?
++                .ok_or("o host recusou iniciar o app")?
++        }
++        Err(e) => return Err(e.to_string()),
++    };
 +
 +    let host = HostInfo {
 +        address: address.clone(),

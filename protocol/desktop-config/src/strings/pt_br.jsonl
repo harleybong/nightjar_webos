@@ -1997,3 +1997,7 @@
 ["Mouse & keyboard", "Mouse e teclado"]
 ["Results saved to {}", "Resultados salvos em {}"]
 ["Could not save the results", "Não foi possível salvar os resultados"]
+["Audio delay", "Atraso do áudio"]
+["Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.", "Atrasa o som da TV em até 500 ms. Aumente o valor se ouvir o som antes de ver a imagem e inicie uma nova transmissão."]
+["This resolution requires HEVC.", "Essa resolução requer HEVC."]
+["HEVC is unavailable on this TV.", "HEVC está indisponível nesta TV."]

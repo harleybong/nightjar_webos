@@ -114,16 +114,21 @@ impl Scrub {
 
 /// The bitrate slider. `value` (kbps) follows it; true when the new value should be sent.
 pub fn bitrate_slider(ui: &mut egui::Ui, value: &mut u32, enabled: bool) -> bool {
-    bitrate_slider_inner(ui, value, enabled, true)
+    bitrate_slider_inner(ui, value, enabled, true, MAX_KBPS)
 }
 
 /// Compact bitrate slider without a leading "Bitrate" label (for wide cards whose own header
 /// already titles the control).
 pub fn bitrate_slider_bar(ui: &mut egui::Ui, value: &mut u32, enabled: bool) -> bool {
-    bitrate_slider_inner(ui, value, enabled, false)
+    bitrate_slider_inner(ui, value, enabled, false, MAX_KBPS)
 }
 
-fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, enabled: bool, show_label: bool) -> bool {
+/// The full slider, bounded by the playback device's bitrate range.
+pub fn bitrate_slider_limited(ui: &mut egui::Ui, value: &mut u32, enabled: bool, max_kbps: u32) -> bool {
+    bitrate_slider_inner(ui, value, enabled, true, max_kbps)
+}
+
+fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, enabled: bool, show_label: bool, max_kbps: u32) -> bool {
     let mut at = position(*value);
     let before = at;
     let response = ui
@@ -136,7 +141,7 @@ fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, enabled: bool, show_
                 crate::theme::slider(
                     ui,
                     &mut at,
-                    0.0..=f64::from(positions()),
+                    0.0..=position(max_kbps),
                     1.0,
                     |at| bitrate_label(kbps(at)),
                     |rail| rail.step_by(1.0),
@@ -144,7 +149,7 @@ fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, enabled: bool, show_
                         field
                             .speed(0.25)
                             .custom_formatter(|at, _| bitrate_label(kbps(at)))
-                            .custom_parser(|text| parse_bitrate(text).map(position))
+                            .custom_parser(move |text| parse_bitrate(text).map(|rate| position(rate.min(max_kbps))))
                     },
                 )
             })
@@ -152,7 +157,7 @@ fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, enabled: bool, show_
         })
         .inner;
     if at != before {
-        *value = kbps(at);
+        *value = kbps(at).min(max_kbps);
     }
     let mut scrub = ui.data(|d| d.get_temp::<Scrub>(scrub_id())).unwrap_or_default();
     let send = scrub.step(at != before, response.dragged(), response.drag_stopped(), Instant::now());

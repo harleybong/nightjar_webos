@@ -1,0 +1,15 @@
+Nightjar 0.4.2 rebuilds the webOS 4 Starfish module from the SS4S revision
+used by Moonlight TV v1.6.36. SS4S and the public headers in include/ss4s
+are licensed under the GNU LGPL v3 (see LICENSE and GPL-3.0.txt).
+
+Original source, including build scripts:
+https://codeload.github.com/mariotaku/ss4s/tar.gz/9cbad6a97b951aaf8d957b84f14b652ddb3dd5d2
+
+The Nightjar source distribution includes video-only.patch and build-module.sh
+in protocol/webos/native/ss4s. The patch sets the presentation clock at the
+first accepted frame, disables audio synchronization for video-only playback,
+allows larger UHD access units, and propagates firmware errors. The build
+script is run by protocol/build-webos.sh with the pinned webOS SDK.
+
+Nightjar opens lib/ss4s-smp-webos4.so dynamically. You can replace it when
+building or repackaging the app.

@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="title_checkbox_audio_passthrough">オーディオパススルー</string>
-    <string name="summary_checkbox_audio_passthrough">Dolby やマルチチャンネル PCM をそのまま再生できる AV レシーバー、サウンドバー、TV 向けです。PC がその形式で音声を送ります。Dolby は最大で約 30 ms 遅れて届きます。PC の対応が必要です。</string>
-</resources>

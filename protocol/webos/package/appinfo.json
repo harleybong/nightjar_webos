@@ -1,0 +1,14 @@
+{
+    "id": "com.nightjar.webos",
+    "version": "0.4.2",
+    "vendor": "Nightjar",
+    "type": "native",
+    "main": "webos-view",
+    "title": "Nightjar",
+    "icon": "icon.png",
+    "largeIcon": "icon_large.png",
+    "iconColor": "#11141E",
+    "appDescription": "Stream PC games and the desktop to an LG webOS TV",
+    "supportTouchMode": "full",
+    "useAllMouseButtons": true
+}

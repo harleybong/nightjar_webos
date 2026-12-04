@@ -514,6 +514,16 @@ fn the_frame_generation_row_shows_its_whole_line() {
     assert!(shows(&f, "Off · Turn on Host control for this device in the Rubylight console to change it."), "{:?}", f.drawn);
 }
 
+#[test]
+fn the_tv_game_page_omits_frame_generation() {
+    use rubylight_native_api::radeon::ControlState;
+    let mut f = game_page_with_neural(false, ControlState::Configurable, None);
+    assert!(shows(&f, "Frame generation"));
+    f.l.tv = true;
+    f.settle();
+    assert!(!shows(&f, "Frame generation"));
+}
+
 /// The game page's frame generation row:
 /// `NIGHTJAR_SHOTS=<dir> cargo test -p nightjar-desktop frame_generation_screenshots -- --ignored`.
 #[test]

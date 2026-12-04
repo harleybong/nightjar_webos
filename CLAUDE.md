@@ -1,3 +1,0 @@
-# Nightjar
-
-@AGENTS.md

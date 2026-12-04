@@ -1,1 +1,0 @@
-• This update fixes two things in the desktop app. Nothing changes on Android.

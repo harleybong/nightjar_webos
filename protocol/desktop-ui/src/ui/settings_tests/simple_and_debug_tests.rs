@@ -437,6 +437,24 @@ fn settings_search_finds_recommended_rows_from_any_section_only_on_main_settings
 }
 
 #[test]
+fn tv_offers_4k_with_hevc_and_shows_audio_delay() {
+    let mut f = settings_with(Settings::default());
+    f.l.tv = true;
+    f.l.tv_hevc = true;
+    f.l.display = Display { width: 1920, height: 1080, refresh_hz: 60.0, refresh_reported: true };
+    f.l.settings_view.rail_more = false;
+    in_section(&mut f, "Video");
+    assert!(shows(&f, "Video codec"));
+    assert!(!shows(&f, "Frame Warp"));
+    click_value(&mut f, "Resolution", "Native (1920x1080)");
+    assert!(shows(&f, "4K (3840×2160)"), "{:?}", f.drawn);
+    click_last(&mut f, "4K (3840×2160)");
+    assert_eq!((f.l.settings.width, f.l.settings.height), (3840, 2160));
+    in_section(&mut f, "Audio");
+    assert!(shows(&f, "Audio delay"));
+}
+
+#[test]
 fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
     let mut f = settings_read_with(Settings::default());
     f.l.display = Display { width: 3024, height: 1964, refresh_hz: 120.0, refresh_reported: true };

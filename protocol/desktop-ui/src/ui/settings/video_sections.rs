@@ -157,8 +157,21 @@ pub(super) fn draw_video_sections(
         trf("Native {}% ({}x{})", &[&pct, &w, &h])
     };
     let is_native = s.width == 0 || s.height == 0;
+    let tv = rows.tv;
+    let tv_hevc = rows.tv_hevc;
+    let tv_large_modes = tv_hevc && matches!(s.codec, CodecPreference::Auto | CodecPreference::Hevc);
+    let tv_uhd = rows.tv_uhd || tv_large_modes;
+    let (max_width, max_height) = if !tv {
+        (7680, 4320)
+    } else if tv_uhd {
+        crate::config::TV_HEVC_MAX_SIZE
+    } else {
+        crate::config::TV_H264_MAX_SIZE
+    };
     let custom_size = !is_native && (*custom_size_on == Some(screen) || !RESOLUTIONS.contains(&(s.width, s.height)));
-    let current = if is_native {
+    let current = if tv && (s.width, s.height) == crate::config::TV_HEVC_MAX_SIZE {
+        "4K (3840×2160)".to_owned()
+    } else if is_native {
         if native_scale == 100 { native.clone() } else { scaled_label(native_scale) }
     } else if custom_size {
         trf("Custom ({}x{})", &[&s.width, &s.height])
@@ -175,6 +188,14 @@ pub(super) fn draw_video_sections(
                 if ui.selectable_label(is_native && native_scale == 100, native).clicked() {
                     ((s.width, s.height, s.native_scale), chose) = ((0, 0, 100), Some(false));
                 }
+                if tv {
+                    let (w, h) = crate::config::TV_HEVC_MAX_SIZE;
+                    let item = egui::Button::selectable(!is_native && (s.width, s.height) == (w, h), "4K (3840×2160)");
+                    let response = ui.add_enabled(tv_uhd, item);
+                    if response.clicked() {
+                        ((s.width, s.height, s.native_scale), chose) = ((w, h, 100), Some(false));
+                    }
+                }
                 for pct in crate::stream_types::NATIVE_SCALES {
                     let (sw, sh) = crate::stream_types::scaled_native_resolution(display, pct);
                     if (sw, sh) != (display.width, display.height)
@@ -184,6 +205,7 @@ pub(super) fn draw_video_sections(
                     }
                 }
                 for (w, h) in RESOLUTIONS {
+                    if tv && ((w, h) == crate::config::TV_HEVC_MAX_SIZE || w > max_width || h > max_height) { continue; }
                     if ui.selectable_label(!is_native && s.width == w && s.height == h, format!("{w}x{h}")).clicked() {
                         ((s.width, s.height, s.native_scale), chose) = ((w, h, 100), Some(false));
                     }
@@ -205,9 +227,9 @@ pub(super) fn draw_video_sections(
         let before = (s.width, s.height);
         setting_row(ui, s, rows, &["width", "height", "native_scale"], "Custom resolution", "Width and height in pixels.", |ui, s| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                step_value(ui, &mut s.width, 320..=7680, 16.0, |d| d);
+                step_value(ui, &mut s.width, 320..=max_width, 16.0, |d| d);
                 ui.label("×");
-                step_value(ui, &mut s.height, 240..=4320, 16.0, |d| d);
+                step_value(ui, &mut s.height, 240..=max_height, 16.0, |d| d);
             }).response
         });
         if (s.width, s.height) != before { *custom_size_on = Some(screen); }
@@ -229,6 +251,7 @@ pub(super) fn draw_video_sections(
             .show_ui(ui, |ui| {
                 if ui.selectable_value(&mut s.fps, 0, trf("Display ({} Hz)", &[&display_fps])).clicked() { chose = Some(false); }
                 for fps in FRAME_RATES {
+                    if tv && fps > 60 { continue; }
                     if ui.selectable_value(&mut s.fps, fps, trf("{} fps", &[&fps])).clicked() { chose = Some(false); }
                 }
                 if ui.selectable_label(custom_fps, tr("Custom…")).clicked() {
@@ -242,12 +265,23 @@ pub(super) fn draw_video_sections(
     if s.fps != 0 && (*custom_fps_on == Some(screen) || !FRAME_RATES.contains(&s.fps)) {
         let before = s.fps;
         setting_row(ui, s, rows, &["fps"], "Custom frame rate", "Pictures per second.", |ui, s| {
-            step_value(ui, &mut s.fps, CUSTOM_FPS, 1.0, |d| d.suffix(" fps"))
+            let range = if tv { *CUSTOM_FPS.start()..=60 } else { CUSTOM_FPS };
+            step_value(ui, &mut s.fps, range, 1.0, |d| d.suffix(" fps"))
         });
         if s.fps != before { *custom_fps_on = Some(screen); }
     }
     let (w, h, fps, bitrate) = stream_mode(s, display);
-    let recommended = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, display).3;
+    let tv_codec_hevc = tv_large_modes && crate::config::tv_prefers_hevc(s.codec, w, h, s.sdr_10bit);
+    let recommended = if tv {
+        crate::config::tv_default_bitrate_kbps(w.min(max_width), h.min(max_height), fps.min(60), tv_codec_hevc)
+    } else {
+        stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, display).3
+    };
+    let max_mbps = if tv {
+        crate::config::tv_max_bitrate_kbps(w.min(max_width), h.min(max_height), tv_codec_hevc) as f32 / 1000.0
+    } else {
+        2000.0
+    };
     let mut automatic = s.bitrate_kbps == 0;
     setting_row(ui, s, rows, &["bitrate_kbps"], "Automatic bitrate", "Nightjar picks the bitrate for the resolution, frame rate and codec, and follows them when they change. Turn it off to set the bitrate yourself.", |ui, s| {
         let r = toggle(ui, &mut automatic);
@@ -257,13 +291,13 @@ pub(super) fn draw_video_sections(
         r
     });
     if !automatic {
-        let mut mbps = bitrate as f32 / 1000.0;
+        let mut mbps = (bitrate as f32 / 1000.0).min(max_mbps);
         // A chosen bitrate below PyroWave's minimum stays; the row says what it costs.
         if let Some(warning) = pyrowave_bitrate_warning(s, w, h, fps) {
             rows.note(warning, *WARN);
         }
         setting_row(ui, s, rows, &["bitrate_kbps"], "Bitrate", "Video data per second. Higher is sharper and needs a faster network; lower it if the picture stutters or breaks up.", |ui, s| {
-            let r = log_slider(ui, &mut mbps, 0.5..=2000.0, 0.5, mbps_text,
+            let r = log_slider(ui, &mut mbps, (if tv { 1.0 } else { 0.5 })..=max_mbps, 0.5, mbps_text,
                 |rail| rail.logarithmic(true).step_by(0.5),
                 |field| field.suffix(" Mbps").max_decimals(1).speed(0.5));
             if r.changed() {
@@ -272,7 +306,9 @@ pub(super) fn draw_video_sections(
             r
         });
     }
-    rows.preview(Preview::Hdr);
+    if !tv {
+        rows.preview(Preview::Hdr);
+    }
     setting_row(ui, s, rows, &["hdr"], "HDR", "Brighter highlights and richer color on an HDR screen. Turn it on if this screen shows HDR and HDR is on for the PC’s display.", |ui, s| toggle(ui, &mut s.hdr));
     setting_row(ui, s, rows, &["lower_bitrate"], "Lower bitrate", "Never: keep my bitrate can freeze or break up the picture on a link that cannot carry it, and works only with a PC that accepts bitrate changes; choose it when the picture turns soft on a link that can carry more. By default the PC lowers the bitrate when frames are lost that it cannot repair and raises it again afterwards; Lower it sooner lowers it earlier, with a softer picture as the cost.", |ui, s| {
         let current = s.lower_bitrate;
@@ -299,8 +335,15 @@ pub(super) fn draw_video_sections(
             .selected_text(codec_name(s.codec))
             .show_ui(ui, |ui| {
                 for codec in [CodecPreference::Auto, CodecPreference::H264, CodecPreference::Hevc, CodecPreference::Av1] {
-                    ui.selectable_value(&mut s.codec, codec, codec_name(codec));
+                    if tv && codec == CodecPreference::Av1 { continue; }
+                    if tv && codec == CodecPreference::Hevc && !tv_hevc {
+                        ui.add_enabled(false, egui::Button::selectable(false, codec_name(codec)))
+                            .on_disabled_hover_text(tr("HEVC is unavailable on this TV."));
+                    } else {
+                        ui.selectable_value(&mut s.codec, codec, codec_name(codec));
+                    }
                 }
+                if tv { return; }
                 // A Mac decodes PyroWave on the processor where the GPU decoder cannot.
                 let menu_error = if cfg!(target_os = "macos") { None } else { gpu_probe(ui) };
                 if menu_error.is_none() {
@@ -337,7 +380,7 @@ pub(super) fn draw_video_sections(
         }
         response
     });
-    rows.when(!s.hdr);
+    rows.when(if tv { tv_large_modes } else { !s.hdr });
     setting_row(ui, s, rows, &["sdr_10bit"], "Less color banding", "Streams non-HDR video in 10-bit, so skies and gradients show fewer bands. Turn it on if you see banding with HDR off; needs HEVC or AV1 and PC support.", |ui, s| toggle(ui, &mut s.sdr_10bit));
     rows.always();
     setting_row(ui, s, rows, &["frame_warp"], "Frame Warp",

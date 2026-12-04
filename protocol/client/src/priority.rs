@@ -408,7 +408,7 @@ pub fn raise_current_thread(level: ThreadLevel) -> io::Result<Option<Raised>> {
         };
         // The id of this thread, not the helper's that asks the services.
         let tid = current_thread_id();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_arch = "arm")))]
         let ask = |nice| {
             realtime::broker()?
                 .run(SERVICE_BUDGET, move || {
@@ -416,8 +416,8 @@ pub fn raise_current_thread(level: ThreadLevel) -> io::Result<Option<Raised>> {
                 })
                 .and_then(|raised| raised)
         };
-        // Android apps have no D-Bus: setpriority only.
-        #[cfg(not(target_os = "linux"))]
+        // Android apps and 32-bit ARM Linux (webOS TVs) have no D-Bus: setpriority only.
+        #[cfg(not(all(target_os = "linux", not(target_arch = "arm"))))]
         let ask = |_| {
             let _ = tid;
             Err(Vec::new())
@@ -626,7 +626,7 @@ fn current_thread_id() -> u64 {
 
 /// The D-Bus services behind [`ask_services`]: one connection per bus, opened on the broker's
 /// helper thread when a thread first needs it, and kept (a failure too).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "arm")))]
 mod realtime;
 
 #[cfg(windows)]

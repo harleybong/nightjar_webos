@@ -136,6 +136,11 @@ pub(super) fn draw_controls_sections(
     });
     rows.always();
     setting_row(ui, s, rows, &["mute_audio"], "Mute audio", "Plays no stream sound on this device, for example while the PC’s speakers play it. The microphone and “Play audio on the PC too” keep working.", |ui, s| toggle(ui, &mut s.mute_audio));
+    if rows.tv && rows.layer.is_none() {
+        setting_row(ui, s, rows, &["tv_audio_delay_ms"], "Audio delay",
+            "Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.",
+            |ui, s| step_value(ui, &mut s.tv_audio_delay_ms, 0..=crate::config::TV_AUDIO_DELAY_MAX_MS, 10.0, |d| d.suffix(" ms")));
+    }
     setting_row(ui, s, rows, &["audio_passthrough"], "Audio passthrough", "The PC sends uncompressed (PCM) sound, played as is: about 1.5 Mbps for stereo, up to 6 Mbps for 7.1. Leave it off on a slow network; needs PC support.", |ui, s| {
         toggle(ui, &mut s.audio_passthrough)
     });

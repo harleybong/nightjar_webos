@@ -1997,3 +1997,7 @@
 ["Mouse & keyboard", "Fare ve klavye"]
 ["Results saved to {}", "Sonuçlar {} konumuna kaydedildi"]
 ["Could not save the results", "Sonuçlar kaydedilemedi"]
+["Audio delay", "Ses gecikmesi"]
+["Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.", "TV sesini 500 ms’ye kadar geciktirir. Ses görüntüden önce geliyorsa değeri artırın ve yeni bir yayın başlatın."]
+["This resolution requires HEVC.", "Bu çözünürlük HEVC gerektirir."]
+["HEVC is unavailable on this TV.", "Bu TV’de HEVC kullanılamıyor."]

@@ -1997,3 +1997,7 @@
 ["Mouse & keyboard", "マウスとキーボード"]
 ["Results saved to {}", "結果を {} に保存しました"]
 ["Could not save the results", "結果を保存できませんでした"]
+["Audio delay", "音声遅延"]
+["Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.", "テレビの音声を最大500 ms遅らせます。音声が映像より早いときは値を増やし、ストリーミングを開始し直してください。"]
+["This resolution requires HEVC.", "この解像度にはHEVCが必要です。"]
+["HEVC is unavailable on this TV.", "このテレビではHEVCを利用できません。"]

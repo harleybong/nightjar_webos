@@ -1997,3 +1997,7 @@
 ["Mouse & keyboard", "Миша і клавіатура"]
 ["Results saved to {}", "Результати збережено в {}"]
 ["Could not save the results", "Не вдалося зберегти результати"]
+["Audio delay", "Затримка звуку"]
+["Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.", "Затримує звук телевізора на час до 500 мс. Збільште значення, якщо звук випереджає зображення, а тоді почніть нову трансляцію."]
+["This resolution requires HEVC.", "Ця роздільна здатність потребує HEVC."]
+["HEVC is unavailable on this TV.", "HEVC недоступний на цьому телевізорі."]

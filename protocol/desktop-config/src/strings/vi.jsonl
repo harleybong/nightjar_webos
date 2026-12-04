@@ -1997,3 +1997,7 @@
 ["Mouse & keyboard", "Chuột & bàn phím"]
 ["Results saved to {}", "Đã lưu kết quả vào {}"]
 ["Could not save the results", "Không thể lưu kết quả"]
+["Audio delay", "Độ trễ âm thanh"]
+["Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.", "Làm chậm âm thanh của TV tối đa 500 ms. Tăng giá trị nếu âm thanh đến trước hình ảnh, rồi bắt đầu phiên phát mới."]
+["This resolution requires HEVC.", "Độ phân giải này yêu cầu HEVC."]
+["HEVC is unavailable on this TV.", "TV này không hỗ trợ HEVC."]

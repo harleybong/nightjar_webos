@@ -3733,6 +3733,13 @@ override_allowed = true
 android_key = "checkbox_mute_audio"
 
 [[desktop_setting]]
+key = "tv_audio_delay_ms"
+rust_type = "u32"
+default_expr = "0"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
 key = "audio_passthrough"
 rust_type = "bool"
 default_expr = "false"

@@ -1997,3 +1997,7 @@
 ["Mouse & keyboard", "鼠标和键盘"]
 ["Results saved to {}", "结果已保存到 {}"]
 ["Could not save the results", "无法保存结果"]
+["Audio delay", "音频延迟"]
+["Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.", "将电视声音延迟最多 500 毫秒。如果声音比画面更早出现，请增大该值，然后重新开始串流。"]
+["This resolution requires HEVC.", "此分辨率需要 HEVC。"]
+["HEVC is unavailable on this TV.", "此电视无法使用 HEVC。"]

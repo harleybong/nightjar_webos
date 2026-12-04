@@ -139,6 +139,7 @@ pub(in crate::ui) fn value_text(key: &str, s: &Settings, display: &Display, styl
         "quality_min_short_edge" => short_edge_name(s.quality_min_short_edge),
         "quality_min_fps" => trf("{} fps", &[&s.quality_min_fps]),
         "codec" => codec_name(s.codec).to_owned(),
+        "tv_audio_delay_ms" => trf("{} ms", &[&s.tv_audio_delay_ms]),
         "upscaling" => tr(s.upscaling.label()).to_owned(),
         "upscale_sharpness" => format!("{}%", s.upscale_sharpness),
         "decoder" => decoder_name(s.decoder).to_owned(),
@@ -320,6 +321,9 @@ pub(in crate::ui) struct Rows<'a> {
     /// Whether the rows that follow are drawn: a setting they depend on or this device can rule
     /// them out (`when`).
     pub(super) shown: bool,
+    pub(super) tv: bool,
+    pub(super) tv_hevc: bool,
+    pub(super) tv_uhd: bool,
     /// Each section's fold is open.
     pub(super) more: [bool; SECTION_COUNT],
     /// The section's main rows and folded rows its gates show so far, and whether its first
@@ -466,11 +470,11 @@ impl Rows<'_> {
     /// Whether the row `id` is drawn; draws the fold and the headings waiting for it. An `idle`
     /// row (`applies`) shows only in search.
     pub(super) fn shows(&mut self, ui: &mut Ui, id: &'static str, label: &str, description: &str, idle: bool) -> bool {
-        if !self.shown || (idle && !self.searching()) {
+        if !self.shown || (self.tv && super::tv::hides(id)) || (idle && !self.searching()) {
             return false;
         }
         let at = section_index(self.section);
-        let folded = !main_row(id);
+        let folded = !(main_row(id) || (self.tv && matches!(id, "codec" | "tv_audio_delay_ms")));
         // A section without main rows here (Advanced on most computers) lists its rows straight away.
         let behind = folded && self.mains > 0;
         if folded { self.folded += 1 } else { self.mains += 1 }

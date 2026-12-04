@@ -102,6 +102,12 @@ pub struct Launcher {
     pub profiles: Profiles,
     pub network: crate::network_types::Network,
     pub ssid_supported: bool,
+    /// Whether settings are rendered for the TV player.
+    pub tv: bool,
+    /// The TV firmware exposes the Starfish HEVC decoder.
+    pub tv_hevc: bool,
+    /// The TV exposes a UHD panel for the NDL H.264 path.
+    pub tv_uhd: bool,
     home_wifi_name: String,
     /// Every PC's library merged, kept while the PCs and the hidden games are what it was made from.
     pub(crate) library: console::LibraryMemo,
@@ -294,6 +300,9 @@ impl Launcher {
             profiles,
             network: crate::network_types::Network::default(),
             ssid_supported: crate::network_types::SSID_SUPPORTED,
+            tv: false,
+            tv_hevc: false,
+            tv_uhd: false,
             home_wifi_name: String::new(),
             library: console::LibraryMemo::default(),
             edit_settings: Settings::default(),

@@ -46,7 +46,7 @@ pub(super) fn debug_listed(s: &Settings, layer: Option<&Overrides>) -> bool {
     s.show_debug_settings || debug_changed(s) || layer.is_some_and(|layer| SECTION_KEYS[section_index(en("Debug"))].iter().any(|keys| layer.has(keys)))
 }
 
-/// Every setting row's keys, by section, in the order the page draws them with every fold open;
+/// Desktop setting row keys, by section, in the order the page draws them with every fold open;
 /// the first key names the row. Rows that show only with another setting (Custom resolution,
 /// Bitrate, the controller mouse's options) share their keys or are listed where they show. Action
 /// rows (a page, a test) store nothing and are not listed. A test keeps this equal to what the
@@ -123,6 +123,7 @@ mod choices;
 mod controller_section;
 mod controls_sections;
 mod rows;
+mod tv;
 mod view;
 mod video_sections;
 mod widgets;
@@ -273,7 +274,9 @@ impl Launcher {
         let debug = self.settings_view.section == en("Debug") || self.settings_view.searching()
             || debug_listed(&self.settings, layered.then_some(&self.edit_overrides));
         let sections: Vec<&'static str> = SETTINGS_SECTIONS.into_iter()
-            .filter(|s| !(layered && (*s == "App" || *s == "Recommended")) && (debug || *s != en("Debug"))).collect();
+            .filter(|s| !(layered && (*s == "App" || *s == "Recommended")) && (debug || *s != en("Debug")))
+            .filter(|s| !self.tv || !tv::hides_section(s))
+            .collect();
         // The main settings keep their own section: a PC's, game's or profile's settings, which share
         // the view and open on Video, would otherwise leave it there with the list unfolded.
         if layered {
@@ -367,7 +370,10 @@ impl Launcher {
                             profiles = chip.clicked();
                         }
                     }
-                    for name in sections.iter().filter(|s| if layered { !folded } else { rail_folded(s) == folded }) {
+                    for name in sections.iter().filter(|s| {
+                        let folded_section = !layered && rail_folded(s) && !(self.tv && **s == en("Video"));
+                        folded_section == folded
+                    }) {
                         if folded && !open {
                             break;
                         }
@@ -559,6 +565,9 @@ impl Launcher {
             heading: None,
             found: [0; SECTION_COUNT],
             shown: true,
+            tv: self.tv,
+            tv_hevc: self.tv_hevc,
+            tv_uhd: self.tv_uhd,
             more: self.settings_view.more,
             mains: 0,
             past_fold: false,

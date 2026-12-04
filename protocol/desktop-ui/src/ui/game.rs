@@ -287,7 +287,7 @@ impl Launcher {
         };
         let state = self.play_state(host, source, game);
         // Neural Rendering reads the PC while the page is open, if the PC offers it.
-        if offers_neural(host) && self.neural.wanted(host_id, app_id) {
+        if !self.tv && offers_neural(host) && self.neural.wanted(host_id, app_id) {
             commands.push(Command::Neural {
                 host: host_id,
                 game: app_id,

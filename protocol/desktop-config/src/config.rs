@@ -34,6 +34,33 @@ pub use profiles::*;
 use store::HOTKEYS_FILE;
 pub use store::*;
 
+pub const TV_AUDIO_DELAY_MAX_MS: u32 = 500;
+pub const TV_H264_MAX_SIZE: (u32, u32) = (1920, 1080);
+pub const TV_HEVC_MAX_SIZE: (u32, u32) = (3840, 2160);
+pub fn tv_max_bitrate_kbps(width: u32, height: u32, hevc: bool) -> u32 {
+    let uhd = width > TV_H264_MAX_SIZE.0 || height > TV_H264_MAX_SIZE.1;
+    match (uhd, hevc) {
+        (true, true) => 60_000,
+        (true, false) => 50_000,
+        (false, true) => TV_HEVC_MAX_KBPS,
+        (false, false) => TV_H264_MAX_KBPS,
+    }
+}
+
+pub const TV_H264_MAX_KBPS: u32 = 65_000;
+pub const TV_HEVC_MAX_KBPS: u32 = 100_000;
+
+pub fn tv_prefers_hevc(codec: CodecPreference, width: u32, height: u32, ten_bit: bool) -> bool {
+    codec == CodecPreference::Hevc
+        || (codec == CodecPreference::Auto
+            && (width > TV_H264_MAX_SIZE.0 || height > TV_H264_MAX_SIZE.1 || ten_bit))
+}
+
+pub fn tv_default_bitrate_kbps(width: u32, height: u32, fps: u32, hevc: bool) -> u32 {
+    let h264 = default_bitrate_kbps(width, height, fps);
+    if hevc { (h264 * 3 / 4).clamp(2_000, 45_000) } else { h264 }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -89,6 +116,8 @@ pub struct Settings {
     /// "Mute audio": the stream's audio is received and never opened on an output
     /// (`pipeline::audio_renderer`).
     pub mute_audio: bool,
+    /// Extra sound delay on a TV, applied when a stream starts.
+    pub tv_audio_delay_ms: u32,
     /// Ask the PC for PCM audio instead of Opus (`pipeline::passthrough_codecs`).
     pub audio_passthrough: bool,
     pub window_mode: WindowMode,

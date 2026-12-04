@@ -1,0 +1,100 @@
+--- a/modules/webos/smp/src/smp_player.c
++++ b/modules/webos/smp/src/smp_player.c
+@@ -47,7 +47,6 @@
+         free(context);
+         return NULL;
+     }
+-    context->openTime = StarfishPlayerGetTime();
+     context->state = SMP_STATE_UNLOADED;
+     return context;
+ }
+@@ -73,6 +72,8 @@
+         StarfishLibContext->Log(SS4S_LogLevelError, "SMP", "Media already loaded");
+         return false;
+     }
++    ctx->openTime = 0;
++    ctx->shouldStop = false;
+     bool result = false;
+     StarfishMediaAPIs_notifyForeground(ctx->api);
+     StarfishResourceSetMediaId(ctx->res, StarfishMediaAPIs_getMediaID(ctx->api));
+@@ -122,7 +123,10 @@
+         return SMP_FEED_NOT_READY;
+     }
+     char payload[256], result[256];
+-    uint64_t diff = StarfishPlayerGetTime() - ctx->openTime;
++    // The stream clock starts with its first accepted access unit. Decoder setup can
++    // precede the first network frame by hundreds of milliseconds on webOS 4.
++    uint64_t now = StarfishPlayerGetTime();
++    uint64_t diff = ctx->openTime ? now - ctx->openTime : 0;
+     snprintf(payload, sizeof(payload), "{\"bufferAddr\":\"%p\",\"bufferSize\":%u,\"pts\":%llu,\"esData\":%d}",
+              data, size, diff, esData);
+     StarfishMediaAPIs_feed(ctx->api, payload, result, 256);
+@@ -134,6 +138,7 @@
+         return SMP_FEED_ERROR;
+     }
+     if (ctx->state == SMP_STATE_LOADED) {
++        ctx->openTime = now;
+         ctx->state = SMP_STATE_PLAYING;
+         StarfishResourceStartPlaying(ctx->res);
+     }
+@@ -161,24 +166,24 @@
+     switch (type) {
+         case STARFISH_EVENT_FRAMEREADY: {
+             StarfishPlayerLock(ctx);
+-            if (ctx->state == SMP_STATE_PLAYING) {
++            if (ctx->state == SMP_STATE_PLAYING && numValue >= 0) {
+                 uint64_t ptsNow = StarfishPlayerGetTime() - ctx->openTime;
+-                StarfishLibContext->VideoStats.ReportFrame(ctx->player, (ptsNow - numValue) / 1000);
++                if ((uint64_t) numValue <= ptsNow && ptsNow - numValue < 5000000000ULL) {
++                    StarfishLibContext->VideoStats.ReportFrame(ctx->player, (ptsNow - numValue) / 1000);
++                }
+             }
+             StarfishPlayerUnlock(ctx);
+             break;
+         }
+         case STARFISH_EVENT_STR_ERROR:
++        case STARFISH_EVENT_INT_ERROR:
++            StarfishPlayerLock(ctx);
++            ctx->shouldStop = true;
++            StarfishPlayerUnlock(ctx);
+             StarfishLibContext->Log(SS4S_LogLevelWarn, "SMP",
+-                                    "LoadCallback STARFISH_EVENT_STR_ERROR, numValue: %lld, strValue: %p\n",
++                                    "Starfish player error %lld, detail %p",
+                                     numValue, strValue);
+             break;
+-        case STARFISH_EVENT_INT_ERROR: {
+-            StarfishLibContext->Log(SS4S_LogLevelWarn, "SMP",
+-                                    "LoadCallback STARFISH_EVENT_INT_ERROR, numValue: %lld, strValue: %p\n",
+-                                    numValue, strValue);
+-            break;
+-        }
+         case STARFISH_EVENT_INT_NUM_PROGRAM: {
+             StarfishLibContext->Log(SS4S_LogLevelInfo, "SMP", "LoadCallback STARFISH_EVENT_INT_NUM_PROGRAM %lld\n",
+                                     numValue);
+@@ -292,7 +297,7 @@
+     jvalue_ref contents = jobject_create_var(
+         jkeyval(J_CSTR_TO_JVAL("codec"), codec),
+         jkeyval(J_CSTR_TO_JVAL("esInfo"), jobject_create_var(
+-            jkeyval(J_CSTR_TO_JVAL("pauseAtDecodeTime"), jboolean_create(true)),
++            jkeyval(J_CSTR_TO_JVAL("pauseAtDecodeTime"), jboolean_create(audioInfo != NULL)),
+             jkeyval(J_CSTR_TO_JVAL("ptsToDecode"), jnumber_create_i64(0)),
+             jkeyval(J_CSTR_TO_JVAL("seperatedPTS"), jboolean_true()),
+             J_END_OBJ_DECL
+@@ -335,7 +340,7 @@
+     jobject_set(option, J_CSTR_TO_BUF("externalStreamingInfo"), jobject_create_var(
+         jkeyval(J_CSTR_TO_JVAL("contents"), contents),
+         jkeyval(J_CSTR_TO_JVAL("streamQualityInfo"), jboolean_true()),
+-        jkeyval(J_CSTR_TO_JVAL("audioSync"), jboolean_true()),
++        jkeyval(J_CSTR_TO_JVAL("audioSync"), jboolean_create(audioInfo != NULL)),
+         jkeyval(J_CSTR_TO_JVAL("streamQualityInfoCorruptedFrame"), jboolean_true()),
+         jkeyval(J_CSTR_TO_JVAL("streamQualityInfoNonFlushable"), jboolean_true()),
+         jkeyval(J_CSTR_TO_JVAL("restartStreaming"), jboolean_false()),
+@@ -349,7 +354,7 @@
+              * A very low maximum is meaningless because it only causes the pipeline to discard buffers
+              */
+             jkeyval(J_CSTR_TO_JVAL("srcBufferLevelAudio"), CreateMinMax(1, 32768)),
+-            jkeyval(J_CSTR_TO_JVAL("srcBufferLevelVideo"), CreateMinMax(1, 1048576)),
++            jkeyval(J_CSTR_TO_JVAL("srcBufferLevelVideo"), CreateMinMax(1, videoInfo && (videoInfo->width > 1920 || videoInfo->height > 1080) ? 4194304 : 1048576)),
+             J_END_OBJ_DECL
+         )),
+         J_END_OBJ_DECL

@@ -1997,3 +1997,7 @@
 ["Mouse & keyboard", "滑鼠與鍵盤"]
 ["Results saved to {}", "結果已儲存到 {}"]
 ["Could not save the results", "無法儲存結果"]
+["Audio delay", "音訊延遲"]
+["Delays the TV’s sound by up to 500 ms. Raise it if you hear a sound before you see it, then start a new stream.", "將電視聲音延遲最多 500 毫秒。如果聲音比畫面更早出現，請提高此數值，然後重新開始串流。"]
+["This resolution requires HEVC.", "此解析度需要 HEVC。"]
+["HEVC is unavailable on this TV.", "此電視無法使用 HEVC。"]
